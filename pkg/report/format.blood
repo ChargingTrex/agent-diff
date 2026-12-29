@@ -1,0 +1,519 @@
+/// Pure-Blood formatters for AI agent reports, structured JSON, and unified diffs.
+namespace report
+
+pub struct WorktreeSummary {
+    pub path: str
+    pub branch: str
+    pub head: str
+    pub changed_files: u64
+    pub added_lines: u64
+    pub deleted_lines: u64
+    pub error_count: u64
+    pub warning_count: u64
+}
+
+pub struct ConflictSummary {
+    pub rel_path: str
+    pub worktrees: Vec<str>
+    pub overlap_lines: Vec<u64>
+    pub severity: str
+    pub reason: str
+}
+
+pub struct Data {
+    pub mode: str
+    pub target_a: str
+    pub target_b: str
+    pub elapsed_ms: u64
+    pub scanned_files: u64
+    pub unchanged_files: u64
+    pub diffs: Vec<diffcore.FileDiff>
+    pub findings: Vec<analyzer.Finding>
+    pub worktrees: Vec<WorktreeSummary>
+    pub conflicts: Vec<ConflictSummary>
+    pub feedback: analyzer.AgentFeedback
+}
+
+@derive(Copy, std.Eq)
+pub enum OutputFormat {
+    Agent
+    Json
+    Unified
+}
+
+@derive(Copy, std.Eq)
+pub struct FormatOptions {
+    pub format: OutputFormat = .Agent
+    pub errors_only: bool = false
+    pub stat_only: bool = false
+    pub max_files: u64 = 200u64
+    pub max_hunks: u64 = 50u64
+}
+
+priv fn status_tag(st: diffcore.FileStatus) -> str {
+    match st {
+        .Added => "A"
+        .Deleted => "D"
+        .Modified => "M"
+        .Renamed => "R"
+        .Unchanged => "="
+    }
+}
+
+priv fn sev_tag(s: analyzer.Severity) -> str {
+    match s {
+        .Error => "ERROR"
+        .Warning => "WARN"
+    }
+}
+
+priv fn count_totals(data: Data) -> (u64, u64, u64, u64, u64, u64) {
+    let changed: u64 = 0
+    let added: u64 = 0
+    let deleted: u64 = 0
+    let struct_count: u64 = 0
+    for fd in data.diffs {
+        if fd.status != .Unchanged {
+            changed += 1
+            added += fd.added
+            deleted += fd.deleted
+            struct_count += fd.structural.len()
+        }
+    }
+    let errs: u64 = 0
+    let warns: u64 = 0
+    for f in data.findings {
+        if f.severity == .Error {
+            errs += 1
+        } else {
+            warns += 1
+        }
+    }
+    (changed, added, deleted, errs, warns, struct_count)
+}
+
+priv fn format_struct_change(sc: diffcore.StructuralChange) -> str {
+    match sc.kind {
+        .Added => "+ ${sc.symbol_kind} ${sc.new_name} (L${sc.new_line})"
+        .Removed => "- ${sc.symbol_kind} ${sc.old_name} (L${sc.old_line})"
+        .Renamed => "rename ${sc.symbol_kind} ${sc.old_name} -> ${sc.new_name} (L${sc.old_line}->L${sc.new_line})"
+        .SignatureChanged => {
+            if sc.old_params >= 0i64 && sc.new_params >= 0i64 && sc.old_params != sc.new_params {
+                "sig ${sc.symbol_kind} ${sc.new_name} (${sc.old_params}->${sc.new_params} params, L${sc.new_line})"
+            } else {
+                "sig ${sc.symbol_kind} ${sc.new_name} (L${sc.new_line})"
+            }
+        }
+        .BodyModified => "body ${sc.symbol_kind} ${sc.new_name} (L${sc.new_line})"
+    }
+}
+
+priv fn render_agent(data: Data, options: FormatOptions) -> str {
+    let out = std.bytes.Bytes.with_capacity(1024)
+    let (changed, added, deleted, errs, warns, struct_count) = count_totals(data)
+
+    // Summary header (compact single line for agent context efficiency).
+    out.push_str("agent-diff [${data.mode}]")
+    if !data.target_a.is_empty() && !data.target_b.is_empty() {
+        out.push_str(" ${data.target_a} -> ${data.target_b}")
+    } else if !data.target_a.is_empty() {
+        out.push_str(" ${data.target_a}")
+    }
+    out.push_str(" | ${changed} changed (+${added} -${deleted}")
+    if struct_count > 0 {
+        out.push_str(", $struct_count struct")
+    }
+    out.push_str("), ${errs} errors, ${warns} warnings")
+    if data.conflicts.len() > 0 {
+        out.push_str(", ${data.conflicts.len()} wt-conflicts")
+    }
+    if data.elapsed_ms > 0 {
+        out.push_str(" | ${data.elapsed_ms}ms")
+    }
+    out.push_str("\n")
+
+    // Section 1: Errors & Root Causes (highest priority for agents).
+    if data.findings.len() > 0 {
+        out.push_str("\nERRORS & ROOT CAUSES (${errs} errors, ${warns} warnings")
+        if data.feedback.root_cause_count > 0 || data.feedback.cascading_count > 0 {
+            out.push_str("; ${data.feedback.root_cause_count} root, ${data.feedback.cascading_count} cascading")
+        }
+        out.push_str("):\n")
+        for f in data.findings {
+            let tag = sev_tag(f.severity)
+            out.push_str("  [$tag] ${f.code} ${f.file}:${f.line}:${f.col}\n")
+            out.push_str("    msg: ${f.message}\n")
+            let cause_lbl = analyzer.cause_label(f.cause.kind)
+            out.push_str("    src: $cause_lbl")
+            if !f.cause.source_file.is_empty() {
+                out.push_str(" (${f.cause.source_file}")
+                if f.cause.source_line > 0 {
+                    out.push_str(":${f.cause.source_line}")
+                }
+                out.push_str(")")
+            }
+            if !f.cause.explanation.is_empty() {
+                out.push_str(" - ${f.cause.explanation}")
+            }
+            out.push_str("\n")
+            if !f.cause.git_commit.is_empty() {
+                out.push_str("    blame: ${f.cause.git_commit} by ${f.cause.git_author} (${f.cause.git_summary})\n")
+            }
+            if !f.snippet.is_empty() {
+                out.push_str("    code: ${f.snippet}\n")
+            }
+            if !f.suggested_fix.is_empty() {
+                out.push_str("    fix: ${f.suggested_fix}\n")
+            }
+        }
+    }
+
+    // Section 2: Actionable agent feedback (priority-ordered next steps & mistake patterns).
+    if data.feedback.next_actions.len() > 0 {
+        out.push_str("\nAGENT NEXT ACTIONS:\n")
+        for act in data.feedback.next_actions {
+            out.push_str("  [P${act.priority}] ${act.file}:${act.line} — ${act.action}\n")
+        }
+    }
+    if data.feedback.patterns.len() > 0 {
+        out.push_str("\nMISTAKE PATTERNS:\n")
+        for pat in data.feedback.patterns {
+            out.push_str("  ${pat.code} (x${pat.count}): ${pat.rule_summary}\n")
+        }
+    }
+
+    // Section 3: Worktree summary & cross-worktree conflicts.
+    if data.worktrees.len() > 0 {
+        out.push_str("\nWORKTREES (${data.worktrees.len()}):\n")
+        for wt in data.worktrees {
+            let label = if !wt.branch.is_empty() { wt.branch } else { "(detached)" }
+            out.push_str("  [$label @ ${wt.head}] ${wt.path} | ${wt.changed_files} changed (+${wt.added_lines} -${wt.deleted_lines}) | ${wt.error_count} errors, ${wt.warning_count} warnings\n")
+        }
+    }
+    if data.conflicts.len() > 0 {
+        out.push_str("\nWORKTREE CONFLICTS (${data.conflicts.len()}):\n")
+        for c in data.conflicts {
+            out.push_str("  [${c.severity}] ${c.rel_path} (${c.reason})\n")
+            out.push_str("    worktrees: ")
+            let wi: u64 = 0
+            while wi < c.worktrees.len() {
+                if wi > 0 { out.push_str(", ") }
+                out.push_str(c.worktrees[wi])
+                wi += 1
+            }
+            out.push_str("\n")
+            if c.overlap_lines.len() > 0 {
+                out.push_str("    overlap_lines: ")
+                let li: u64 = 0
+                while li < c.overlap_lines.len() {
+                    if li > 0 { out.push_str(", ") }
+                    out.push_u64(c.overlap_lines[li])
+                    li += 1
+                }
+                out.push_str("\n")
+            }
+        }
+    }
+
+    // Section 4: Changed files, structural changes & hunks (omitted when --errors-only).
+    if !options.errors_only && changed > 0 {
+        out.push_str("\nDIFFS ($changed files):\n")
+        let shown_files: u64 = 0
+        for fd in data.diffs {
+            if fd.status == .Unchanged {
+                continue
+            }
+            if shown_files >= options.max_files {
+                out.push_str("  ... (${changed - shown_files} more files truncated)\n")
+                break
+            }
+            shown_files += 1
+            let path = if !fd.new_path.is_empty() { fd.new_path } else { fd.old_path }
+            if fd.is_binary {
+                out.push_str("  ${status_tag(fd.status)} $path (binary)\n")
+                continue
+            }
+            out.push_str("  ${status_tag(fd.status)} $path (+${fd.added} -${fd.deleted})\n")
+            for sc in fd.structural {
+                out.push_str("    [struct] ${format_struct_change(sc)}\n")
+            }
+            if options.stat_only {
+                continue
+            }
+            let shown_hunks: u64 = 0
+            for h in fd.hunks {
+                if shown_hunks >= options.max_hunks {
+                    out.push_str("    ... (${fd.hunks.len() - shown_hunks} more hunks truncated)\n")
+                    break
+                }
+                shown_hunks += 1
+                out.push_str("    @@ -${h.old_start},${h.old_count} +${h.new_start},${h.new_count} @@")
+                if !h.header_hint.is_empty() {
+                    out.push_str(" ${h.header_hint}")
+                }
+                out.push_str("\n")
+                for ln in h.lines {
+                    match ln.kind {
+                        .Equal => out.push_str("     ${ln.text}\n")
+                        .Delete => out.push_str("    -${ln.text}\n")
+                        .Insert => out.push_str("    +${ln.text}\n")
+                    }
+                }
+            }
+        }
+    }
+
+    out.to_str() ?? ""
+}
+
+priv fn render_json(data: Data, options: FormatOptions) -> str {
+    let (changed, added, deleted, errs, warns, struct_count) = count_totals(data)
+    let w = std.json.Writer.with_capacity(1536)
+    w.begin_object()
+    w.field_bool("ok", errs == 0)
+    w.field_str("mode", data.mode)
+    w.field_str("target_a", data.target_a)
+    w.field_str("target_b", data.target_b)
+    w.field_u64("elapsed_ms", data.elapsed_ms)
+
+    w.key("summary")
+    w.begin_object()
+    w.field_u64("scanned_files", data.scanned_files)
+    w.field_u64("unchanged_files", data.unchanged_files)
+    w.field_u64("changed_files", changed)
+    w.field_u64("structural_changes", struct_count)
+    w.field_u64("added_lines", added)
+    w.field_u64("deleted_lines", deleted)
+    w.field_u64("errors", errs)
+    w.field_u64("warnings", warns)
+    w.field_u64("worktrees", data.worktrees.len())
+    w.field_u64("conflicts", data.conflicts.len())
+    w.end_object()
+
+    w.key("findings")
+    w.begin_array()
+    for f in data.findings {
+        w.begin_object()
+        w.field_str("code", f.code)
+        w.field_str("severity", if f.severity == .Error { "error" } else { "warning" })
+        w.field_str("file", f.file)
+        w.field_u64("line", f.line)
+        w.field_u64("col", f.col)
+        w.field_str("message", f.message)
+        w.field_str("snippet", f.snippet)
+        w.field_str("suggested_fix", f.suggested_fix)
+        w.key("root_cause")
+        w.begin_object()
+        w.field_str("kind", analyzer.cause_label(f.cause.kind))
+        w.field_str("source_file", f.cause.source_file)
+        w.field_u64("source_line", f.cause.source_line)
+        w.field_str("source_symbol", f.cause.source_symbol)
+        w.field_str("explanation", f.cause.explanation)
+        if !f.cause.git_commit.is_empty() {
+            w.field_str("git_commit", f.cause.git_commit)
+            w.field_str("git_author", f.cause.git_author)
+            w.field_str("git_summary", f.cause.git_summary)
+        }
+        w.end_object()
+        w.end_object()
+    }
+    w.end_array()
+
+    w.key("agent_feedback")
+    w.begin_object()
+    w.field_u64("root_cause_count", data.feedback.root_cause_count)
+    w.field_u64("cascading_count", data.feedback.cascading_count)
+    w.key("patterns")
+    w.begin_array()
+    for pat in data.feedback.patterns {
+        w.begin_object()
+        w.field_str("code", pat.code)
+        w.field_u64("count", pat.count)
+        w.field_str("rule_summary", pat.rule_summary)
+        w.end_object()
+    }
+    w.end_array()
+    w.key("next_actions")
+    w.begin_array()
+    for act in data.feedback.next_actions {
+        w.begin_object()
+        w.field_u64("priority", act.priority)
+        w.field_str("file", act.file)
+        w.field_u64("line", act.line)
+        w.field_str("action", act.action)
+        w.field_str("reason", act.reason)
+        w.end_object()
+    }
+    w.end_array()
+    w.end_object()
+
+    w.key("worktrees")
+    w.begin_array()
+    for wt in data.worktrees {
+        w.begin_object()
+        w.field_str("path", wt.path)
+        w.field_str("branch", wt.branch)
+        w.field_str("head", wt.head)
+        w.field_u64("changed_files", wt.changed_files)
+        w.field_u64("added_lines", wt.added_lines)
+        w.field_u64("deleted_lines", wt.deleted_lines)
+        w.field_u64("errors", wt.error_count)
+        w.field_u64("warnings", wt.warning_count)
+        w.end_object()
+    }
+    w.end_array()
+
+    w.key("worktree_conflicts")
+    w.begin_array()
+    for c in data.conflicts {
+        w.begin_object()
+        w.field_str("rel_path", c.rel_path)
+        w.field_str("severity", c.severity)
+        w.field_str("reason", c.reason)
+        w.key("worktrees")
+        w.begin_array()
+        for wl in c.worktrees {
+            w.str(wl)
+        }
+        w.end_array()
+        w.key("overlap_lines")
+        w.begin_array()
+        for ln in c.overlap_lines {
+            w.u64(ln)
+        }
+        w.end_array()
+        w.end_object()
+    }
+    w.end_array()
+
+    w.key("files")
+    w.begin_array()
+    if !options.errors_only {
+        let shown: u64 = 0
+        for fd in data.diffs {
+            if fd.status == .Unchanged {
+                continue
+            }
+            if shown >= options.max_files {
+                break
+            }
+            shown += 1
+            w.begin_object()
+            w.field_str("old_path", fd.old_path)
+            w.field_str("new_path", fd.new_path)
+            w.field_str("status", status_tag(fd.status))
+            w.field_bool("is_binary", fd.is_binary)
+            w.field_u64("added", fd.added)
+            w.field_u64("deleted", fd.deleted)
+            w.key("structural_changes")
+            w.begin_array()
+            for sc in fd.structural {
+                w.begin_object()
+                w.field_str("kind", diffcore.struct_change_label(sc.kind))
+                w.field_str("symbol_kind", sc.symbol_kind)
+                w.field_str("old_name", sc.old_name)
+                w.field_str("new_name", sc.new_name)
+                w.field_u64("old_line", sc.old_line)
+                w.field_u64("new_line", sc.new_line)
+                w.field_i64("old_params", sc.old_params)
+                w.field_i64("new_params", sc.new_params)
+                w.end_object()
+            }
+            w.end_array()
+            if !options.stat_only {
+                w.key("hunks")
+                w.begin_array()
+                let hs: u64 = 0
+                for h in fd.hunks {
+                    if hs >= options.max_hunks {
+                        break
+                    }
+                    hs += 1
+                    w.begin_object()
+                    w.field_u64("old_start", h.old_start)
+                    w.field_u64("old_count", h.old_count)
+                    w.field_u64("new_start", h.new_start)
+                    w.field_u64("new_count", h.new_count)
+                    w.field_str("header_hint", h.header_hint)
+                    w.end_object()
+                }
+                w.end_array()
+            }
+            w.end_object()
+        }
+    }
+    w.end_array()
+
+    w.end_object()
+    w.newline()
+    w.finish()
+}
+
+priv fn render_unified(data: Data, options: FormatOptions) -> str {
+    let out = std.bytes.Bytes.with_capacity(1024)
+    if !options.errors_only {
+        let shown: u64 = 0
+        for fd in data.diffs {
+            if fd.status == .Unchanged {
+                continue
+            }
+            if shown >= options.max_files {
+                break
+            }
+            shown += 1
+            let a_p = if fd.old_path.is_empty() { "/dev/null" } else { "a/${fd.old_path}" }
+            let b_p = if fd.new_path.is_empty() { "/dev/null" } else { "b/${fd.new_path}" }
+            out.push_str("--- $a_p\n")
+            out.push_str("+++ $b_p\n")
+            if fd.is_binary {
+                out.push_str("Binary files $a_p and $b_p differ\n")
+                continue
+            }
+            if options.stat_only {
+                out.push_str("(${fd.added} added, ${fd.deleted} deleted)\n")
+                continue
+            }
+            let hs: u64 = 0
+            for h in fd.hunks {
+                if hs >= options.max_hunks {
+                    break
+                }
+                hs += 1
+                out.push_str("@@ -${h.old_start},${h.old_count} +${h.new_start},${h.new_count} @@")
+                if !h.header_hint.is_empty() {
+                    out.push_str(" ${h.header_hint}")
+                }
+                out.push_str("\n")
+                for ln in h.lines {
+                    match ln.kind {
+                        .Equal => out.push_str(" ${ln.text}\n")
+                        .Delete => out.push_str("-${ln.text}\n")
+                        .Insert => out.push_str("+${ln.text}\n")
+                    }
+                }
+            }
+        }
+    }
+    if data.findings.len() > 0 {
+        out.push_str("\n# Diagnostics (${data.findings.len()}):\n")
+        for f in data.findings {
+            out.push_str("# [${sev_tag(f.severity)}] ${f.file}:${f.line}:${f.col} ${f.code}: ${f.message}\n")
+            if !f.cause.explanation.is_empty() {
+                out.push_str("#   root_cause: ${f.cause.explanation}\n")
+            }
+            if !f.suggested_fix.is_empty() {
+                out.push_str("#   fix: ${f.suggested_fix}\n")
+            }
+        }
+    }
+    out.to_str() ?? ""
+}
+
+/// Renders `Data` according to `options`.
+pub fn render(data: Data, options: FormatOptions) -> str {
+    match options.format {
+        .Agent => render_agent(data, options)
+        .Json => render_json(data, options)
+        .Unified => render_unified(data, options)
+    }
+}

@@ -1,0 +1,272 @@
+/// Parsers for Blood JSON diagnostics and generic compiler/linter text output.
+namespace analyzer
+
+priv fn parse_severity(s: str) -> Severity {
+    let lower = s.lower()
+    if lower.contains("warn") || lower.contains("info") || lower.contains("note") || lower.contains("hint") {
+        .Warning
+    } else {
+        .Error
+    }
+}
+
+priv fn parse_u64_prefix(s: str) -> Option<u64> {
+    let b: [u8] = s
+    if b.len() == 0 || b[0] < 48u8 || b[0] > 57u8 {
+        return .None
+    }
+    let val: u64 = 0
+    let i: u64 = 0
+    while i < b.len() && b[i] >= 48u8 && b[i] <= 57u8 {
+        val = val * 10 + (b[i] - 48u8).to_u64()
+        i += 1
+    }
+    .Some(val)
+}
+
+priv fn opt_cur_str(c: std.json.Cursor, key: str) -> str {
+    let r: Result<Option<str>, std.json.Bad> = try { c.opt_str(key)? }
+    match r {
+        .Ok(.Some(v)) => v
+        _ => ""
+    }
+}
+
+priv fn opt_cur_u64(c: std.json.Cursor, key: str) -> u64 {
+    let r: Result<Option<u64>, std.json.Bad> = try { c.opt_u64(key)? }
+    match r {
+        .Ok(.Some(v)) => v
+        _ => 0
+    }
+}
+
+/// Parses JSON emitted by `blood --json check` (`{ ok, diagnostics: [...] }`).
+pub fn parse_blood_json(json_text: str) -> Vec<Finding> {
+    let out: Vec<Finding> = []
+    let bytes: [u8] = json_text
+    if bytes.len() == 0 {
+        return out
+    }
+    let root = std.json.Cursor.new(bytes)
+    let diags_res: Result<Option<std.json.Cursor>, std.json.Bad> = try {
+        root.opt_field("diagnostics")?
+    }
+    let diags = match diags_res {
+        .Ok(.Some(arr)) => arr
+        _ => return out
+    }
+
+    while true {
+        let next_res: Result<Option<std.json.Cursor>, std.json.Bad> = try {
+            diags.next_elem()?
+        }
+        let item = match next_res {
+            .Ok(.Some(c)) => c
+            _ => break
+        }
+        let msg = opt_cur_str(item, "message")
+        if msg.is_empty() {
+            msg = opt_cur_str(item, "msg")
+        }
+        let code = opt_cur_str(item, "code")
+        if code.is_empty() {
+            code = "BLOOD_CHECK"
+        }
+        let sev_s = opt_cur_str(item, "severity")
+        if sev_s.is_empty() {
+            sev_s = opt_cur_str(item, "level")
+        }
+        let file = opt_cur_str(item, "file")
+        if file.is_empty() {
+            file = opt_cur_str(item, "path")
+        }
+        let line = opt_cur_u64(item, "line")
+        let col = opt_cur_u64(item, "col")
+        if col == 0 {
+            col = opt_cur_u64(item, "column")
+        }
+        let hint = opt_cur_str(item, "help")
+        if hint.is_empty() {
+            hint = opt_cur_str(item, "hint")
+        }
+        if hint.is_empty() {
+            hint = opt_cur_str(item, "suggestion")
+        }
+
+        // Check nested `span` or `location` object if file/line not at top level.
+        let loc_res: Result<Option<std.json.Cursor>, std.json.Bad> = try {
+            item.opt_field("span")?
+        }
+        if loc_res is .Ok(.Some(sp)) {
+            if file.is_empty() {
+                file = opt_cur_str(sp, "file")
+                if file.is_empty() {
+                    file = opt_cur_str(sp, "path")
+                }
+            }
+            if line == 0 {
+                line = opt_cur_u64(sp, "line")
+            }
+            if col == 0 {
+                col = opt_cur_u64(sp, "col")
+                if col == 0 {
+                    col = opt_cur_u64(sp, "column")
+                }
+            }
+        }
+
+        if msg.is_empty() && file.is_empty() {
+            continue
+        }
+        out.push(Finding {
+            code: code,
+            severity: if sev_s.is_empty() { .Error } else { parse_severity(sev_s) },
+            file: file.clone(),
+            line: line,
+            col: if col == 0 { 1 } else { col },
+            message: msg,
+            snippet: "",
+            suggested_fix: hint,
+            cause: RootCause.new(
+                .CompilerDiagnostic,
+                file,
+                line,
+                "",
+                "Reported by Blood compiler",
+            ),
+        })
+    }
+    out
+}
+
+/// Parses generic compiler diagnostics:
+/// - `path:line:col: error|warning: message`
+/// - `path:line: error|warning: message`
+/// - `path(line,col): error TSxxxx: message`
+/// - Python `File "path", line N`
+pub fn parse_generic_diagnostics(output: str) -> Vec<Finding> {
+    let out: Vec<Finding> = []
+    let lines = output.lines()
+    let py_file = ""
+    let py_line: u64 = 0
+
+    for raw in lines {
+        let line = raw.trim()
+        if line.is_empty() {
+            continue
+        }
+
+        // Python traceback header: File "path.py", line 42
+        if line.starts_with("File \"") {
+            let after = line[6..line.len()]
+            if (try after.find("\", line ")) is .Ok(q_pos) {
+                py_file = after[0..q_pos].clone()
+                let num_s = after[q_pos + 8..after.len()]
+                if parse_u64_prefix(num_s) is .Some(n) {
+                    py_line = n
+                }
+                continue
+            }
+        }
+        if !py_file.is_empty() && (line.contains("Error:") || line.contains("Exception:")) {
+            out.push(Finding {
+                code: "PYTHON_ERROR",
+                severity: .Error,
+                file: py_file.clone(),
+                line: py_line,
+                col: 1,
+                message: line.clone(),
+                snippet: "",
+                suggested_fix: "",
+                cause: RootCause.new(.CompilerDiagnostic, py_file, py_line, "", "Reported by Python"),
+            })
+            py_file = ""
+            py_line = 0
+            continue
+        }
+
+        // TypeScript: path(line,col): error TS1234: msg
+        let ts_ep: Option<u64> = match try line.find("): error ") {
+            .Ok(v) => .Some(v)
+            .Err(_) => match try line.find("): warning ") {
+                .Ok(v) => .Some(v)
+                .Err(_) => .None
+            }
+        }
+        if ts_ep is .Some(ep) {
+            let prefix = line[0..ep]
+            if (try prefix.find("(")) is .Ok(lp) {
+                let path = prefix[0..lp].clone()
+                let coords = prefix[lp + 1..prefix.len()]
+                if (try coords.find(",")) is .Ok(cp) {
+                    let ln = parse_u64_prefix(coords[0..cp]) ?? 0
+                    let cl = parse_u64_prefix(coords[cp + 1..coords.len()]) ?? 1
+                    let rest = line[ep + 3..line.len()].trim()
+                    let is_warn = rest.starts_with("warning")
+                    out.push(Finding {
+                        code: "COMPILER_DIAG",
+                        severity: if is_warn { .Warning } else { .Error },
+                        file: path.clone(),
+                        line: ln,
+                        col: cl,
+                        message: rest,
+                        snippet: "",
+                        suggested_fix: "",
+                        cause: RootCause.new(.CompilerDiagnostic, path, ln, "", "Reported by compiler"),
+                    })
+                    continue
+                }
+            }
+        }
+
+        // Standard: path:line:col: error: msg  OR  path:line: error: msg
+        let lower = line.lower()
+        let is_err = lower.contains(": error")
+        let is_warn = !is_err && lower.contains(": warning")
+        if !is_err && !is_warn {
+            continue
+        }
+
+        let parts = line.split(":")
+        if parts.len() < 4 {
+            continue
+        }
+        let path = parts[0].trim()
+        if path.is_empty() {
+            continue
+        }
+        let ln_opt = parse_u64_prefix(parts[1].trim())
+        if ln_opt is .None {
+            continue
+        }
+        let ln = ln_opt ?? 0
+        let cl: u64 = 1
+        let msg_start: u64 = 2
+        if parse_u64_prefix(parts[2].trim()) is .Some(cval) {
+            cl = cval
+            msg_start = 3
+        }
+        let msg_buf = std.bytes.Bytes.new()
+        let pi = msg_start
+        while pi < parts.len() {
+            if pi > msg_start {
+                msg_buf.push_str(":")
+            }
+            msg_buf.push_str(parts[pi])
+            pi += 1
+        }
+        let msg = (msg_buf.to_str() ?? "").trim()
+        out.push(Finding {
+            code: "COMPILER_DIAG",
+            severity: if is_warn { .Warning } else { .Error },
+            file: path.clone(),
+            line: ln,
+            col: cl,
+            message: msg,
+            snippet: "",
+            suggested_fix: "",
+            cause: RootCause.new(.CompilerDiagnostic, path, ln, "", "Reported by compiler"),
+        })
+    }
+    out
+}

@@ -1,0 +1,6 @@
+/// `diffcore`: pure-Blood FNV-1a hashing, zero-copy line spans, Myers O(ND) diff, and hunk grouping.
+Package {
+    name: "diffcore"
+    version: "0.1.0"
+    caps: []
+}

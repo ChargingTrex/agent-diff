@@ -1,0 +1,10 @@
+/// `report`: pure-Blood agent, JSON, and unified diff formatters.
+Package {
+    name: "report"
+    version: "0.1.0"
+    caps: []
+    deps: [
+        Dep { name: "diffcore" }
+        Dep { name: "analyzer" }
+    ]
+}

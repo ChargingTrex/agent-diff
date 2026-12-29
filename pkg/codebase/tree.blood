@@ -1,0 +1,291 @@
+/// Fast directory tree walker and hash-accelerated two-tree diff engine.
+namespace codebase
+
+pub struct Error {
+    pub message: str
+}
+
+pub struct WalkOptions {
+    pub use_default_ignores: bool = true
+    pub extra_ignores: Vec<str> = []
+    pub max_file_bytes: u64 = 16_000_000u64
+    pub max_files: u64 = 20_000u64
+}
+
+pub struct TreeEntry {
+    pub rel_path: str
+    pub abs_path: str
+    pub size: u64
+    pub dev: u64 = 0u64
+    pub inode: u64 = 0u64
+}
+
+pub struct DiffBundle {
+    pub diffs: Vec<diffcore.FileDiff>
+    pub new_contents: Map<str, std.bytes.Bytes>
+    pub all_contents: Map<str, std.bytes.Bytes>
+    pub scanned_files: u64
+    pub unchanged_files: u64
+}
+
+/// Default ignored directory names when scanning codebases.
+priv fn is_default_ignored(name: str) -> bool {
+    name == ".git" ||
+    name == ".blood" ||
+    name == "target" ||
+    name == "node_modules" ||
+    name == "dist" ||
+    name == "build" ||
+    name == "__pycache__" ||
+    name == ".venv" ||
+    name == "venv" ||
+    name == ".cache" ||
+    name == ".next" ||
+    name == ".turbo" ||
+    name == "out"
+}
+
+pub fn should_ignore_name(name: str, options: WalkOptions) -> bool {
+    if options.use_default_ignores && is_default_ignored(name) {
+        return true
+    }
+    for ig in options.extra_ignores {
+        if ig == name {
+            return true
+        }
+    }
+    false
+}
+
+priv fn should_ignore_rel_path(rel_path: str, options: WalkOptions) -> bool {
+    let parts = rel_path.split("/")
+    for p in parts {
+        if should_ignore_name(p, options) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn collect_tree(
+    dir: str,
+    rel_prefix: str,
+    options: WalkOptions,
+    mut out: Vec<TreeEntry>,
+) needs { std.sys.Fs } fails { Error } {
+    if out.len() >= options.max_files {
+        return
+    }
+    let entries = std.sys.Fs.list(dir) catch {
+        e => fail Error { message: "$dir: failed to list directory ($e)" }
+    }
+    // Sort entry names for deterministic traversal order.
+    let names = [entry.name.clone() for entry in entries]
+    names.sort()
+
+    let by_name: Map<str, std.sys.FileKind> = Map.new()
+    for entry in entries {
+        by_name.insert(entry.name.clone(), entry.kind)
+    }
+
+    for name in names {
+        if name == "." || name == ".." {
+            continue
+        }
+        if should_ignore_name(name, options) {
+            continue
+        }
+        if out.len() >= options.max_files {
+            break
+        }
+        let kind = by_name.get_view(name) ?? .Other
+        if kind == .Symlink || kind == .Other {
+            continue
+        }
+        let abs = std.path.join(dir, name)
+        let rel = if rel_prefix.is_empty() { name.clone() } else { "$rel_prefix/$name" }
+        if kind == .Dir {
+            collect_tree(abs, rel, options, mut out)?
+        } else if kind == .File {
+            let sz: u64 = 0
+            let dv: u64 = 0
+            let ino: u64 = 0
+            if (try std.sys.Fs.stat(abs)) is .Ok(st) {
+                sz = st.len
+                dv = st.dev
+                ino = st.inode
+            }
+            out.push(TreeEntry { rel_path: rel, abs_path: abs, size: sz, dev: dv, inode: ino })
+        }
+    }
+}
+
+/// Recursively collects regular files under `root`, honoring `options` ignores and limits.
+pub fn scan_tree(root: str, options: WalkOptions) -> Vec<TreeEntry> needs { std.sys.Fs } fails { Error } {
+    let out: Vec<TreeEntry> = []
+    let st = std.sys.Fs.stat(root) catch {
+        e => fail Error { message: "$root: cannot stat directory ($e)" }
+    }
+    if st.kind != .Dir {
+        fail Error { message: "$root: not a directory" }
+    }
+    collect_tree(root, "", options, mut out)?
+    out
+}
+
+/// Reads a regular file safely up to `max_bytes`, returning empty bytes on non-regular/oversized files.
+pub fn read_file_bytes(path: str, max_bytes: u64) -> Option<std.bytes.Bytes> needs { std.sys.Fs } {
+    match try std.sys.Fs.read_regular_bounded(path, max_bytes) {
+        .Ok(b) => .Some(move b)
+        .Err(_) => .None
+    }
+}
+
+/// Diffs two directory trees using inode + size + byte-equality fast paths before Myers diff.
+pub fn diff_trees(
+    old_root: str,
+    new_root: str,
+    options: WalkOptions,
+    context: u64,
+    load_all_for_refs: bool,
+) -> DiffBundle needs { std.sys.Fs } fails { Error } {
+    let old_entries = scan_tree(old_root, options)?
+    let new_entries = scan_tree(new_root, options)?
+
+    let old_map: Map<str, TreeEntry> = Map.new()
+    for e in old_entries {
+        old_map.insert(e.rel_path.clone(), e.clone())
+    }
+    let new_map: Map<str, TreeEntry> = Map.new()
+    for e in new_entries {
+        new_map.insert(e.rel_path.clone(), e.clone())
+    }
+
+    let all_keys_set: Set<str> = Set.new()
+    let all_keys: Vec<str> = []
+    for e in old_entries {
+        if !all_keys_set.contains(e.rel_path) {
+            all_keys_set.insert(e.rel_path.clone())
+            all_keys.push(e.rel_path.clone())
+        }
+    }
+    for e in new_entries {
+        if !all_keys_set.contains(e.rel_path) {
+            all_keys_set.insert(e.rel_path.clone())
+            all_keys.push(e.rel_path.clone())
+        }
+    }
+    all_keys.sort()
+
+    let diffs: Vec<diffcore.FileDiff> = []
+    let new_contents: Map<str, std.bytes.Bytes> = Map.new()
+    let all_contents: Map<str, std.bytes.Bytes> = Map.new()
+    let empty = std.bytes.Bytes.new()
+    let scanned: u64 = 0
+    let unchanged: u64 = 0
+
+    for rel in all_keys {
+        scanned += 1
+        let old_opt = old_map.get_view(rel)
+        let new_opt = new_map.get_view(rel)
+
+        match (old_opt, new_opt) {
+            (.Some(oe), .Some(ne)) => {
+                // Fast path: identical inode on same device (hardlink/same dir).
+                if oe.dev != 0u64 && oe.dev == ne.dev && oe.inode == ne.inode && oe.size == ne.size {
+                    unchanged += 1
+                    continue
+                }
+                if oe.size > options.max_file_bytes || ne.size > options.max_file_bytes {
+                    if oe.size == ne.size {
+                        unchanged += 1
+                    }
+                    continue
+                }
+                let ob = read_file_bytes(oe.abs_path, options.max_file_bytes)
+                let nb = read_file_bytes(ne.abs_path, options.max_file_bytes)
+                match (ob, nb) {
+                    (.Some(old_b), .Some(new_b)) => {
+                        let same = oe.size == ne.size && diffcore.bytes_equal(old_b.view_of(), new_b.view_of())
+                        if same {
+                            unchanged += 1
+                            if load_all_for_refs && !diffcore.is_binary(new_b.view_of()) {
+                                all_contents.insert(rel.clone(), move new_b)
+                            }
+                        } else {
+                            let fd = diffcore.diff_files(
+                                rel, rel, old_b.view_of(), new_b.view_of(), .Modified, context,
+                            )
+                            diffs.push(move fd)
+                            if load_all_for_refs && !diffcore.is_binary(new_b.view_of()) {
+                                all_contents.insert(rel.clone(), new_b.clone())
+                            }
+                            new_contents.insert(rel.clone(), move new_b)
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            (.None, .Some(ne)) => {
+                if ne.size > options.max_file_bytes {
+                    continue
+                }
+                if read_file_bytes(ne.abs_path, options.max_file_bytes) is .Some(new_b) {
+                    let fd = diffcore.diff_files(
+                        "", rel, empty.view_of(), new_b.view_of(), .Added, context,
+                    )
+                    diffs.push(move fd)
+                    if load_all_for_refs && !diffcore.is_binary(new_b.view_of()) {
+                        all_contents.insert(rel.clone(), new_b.clone())
+                    }
+                    new_contents.insert(rel.clone(), move new_b)
+                }
+            }
+            (.Some(oe), .None) => {
+                if oe.size > options.max_file_bytes {
+                    continue
+                }
+                if read_file_bytes(oe.abs_path, options.max_file_bytes) is .Some(old_b) {
+                    let fd = diffcore.diff_files(
+                        rel, "", old_b.view_of(), empty.view_of(), .Deleted, context,
+                    )
+                    diffs.push(move fd)
+                }
+            }
+            (.None, .None) => {}
+        }
+    }
+
+    DiffBundle {
+        diffs: move diffs,
+        new_contents: move new_contents,
+        all_contents: move all_contents,
+        scanned_files: scanned,
+        unchanged_files: unchanged,
+    }
+}
+
+/// Lazily loads any text files under `root` not yet present in `into` for cross-file reference checks.
+pub fn load_remaining_text_files(
+    root: str,
+    options: WalkOptions,
+    mut into: Map<str, std.bytes.Bytes>,
+) needs { std.sys.Fs } {
+    if (try scan_tree(root, options)) is .Ok(entries) {
+        for e in entries {
+            if into.contains(e.rel_path) || e.size > options.max_file_bytes {
+                continue
+            }
+            if read_file_bytes(e.abs_path, options.max_file_bytes) is .Some(b) {
+                if !diffcore.is_binary(b.view_of()) {
+                    into.insert(e.rel_path.clone(), move b)
+                }
+            }
+        }
+    }
+}
+
+/// Checks if a relative path should be skipped given `options`.
+pub fn is_ignored_rel(rel_path: str, options: WalkOptions) -> bool {
+    should_ignore_rel_path(rel_path, options)
+}

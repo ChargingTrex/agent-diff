@@ -1,0 +1,560 @@
+/// Myers O(ND) line diff algorithm, hunk grouping, header hints, and overlap helpers.
+namespace diffcore
+
+priv const MAX_EDIT_DISTANCE: u64 = 1024u64
+priv const HEADER_SCAN_LIMIT: u64 = 80u64
+
+@derive(Copy, std.Eq, std.Show)
+pub enum EditKind {
+    Equal
+    Delete
+    Insert
+}
+
+@derive(Copy, std.Eq, std.Show)
+pub enum FileStatus {
+    Added
+    Deleted
+    Modified
+    Renamed
+    Unchanged
+}
+
+@derive(std.Eq)
+pub struct DiffLine {
+    pub kind: EditKind
+    pub old_line: u64
+    pub new_line: u64
+    pub text: str
+}
+
+@derive(std.Eq)
+pub struct Hunk {
+    pub old_start: u64
+    pub old_count: u64
+    pub new_start: u64
+    pub new_count: u64
+    pub header_hint: str
+    pub lines: Vec<DiffLine>
+}
+
+@derive(std.Eq)
+pub struct FileDiff {
+    pub old_path: str
+    pub new_path: str
+    pub status: FileStatus
+    pub is_binary: bool
+    pub added: u64
+    pub deleted: u64
+    pub old_hash: u64
+    pub new_hash: u64
+    pub hunks: Vec<Hunk>
+    pub structural: Vec<StructuralChange>
+}
+
+@derive(Copy, std.Eq)
+priv struct EditOp {
+    priv kind: EditKind
+    priv old_idx: u64
+    priv new_idx: u64
+}
+
+priv fn is_decl_hint(line: str) -> bool {
+    let t = line.trim()
+    t.starts_with("pub fn ") ||
+    t.starts_with("priv fn ") ||
+    t.starts_with("fn ") ||
+    t.starts_with("pub struct ") ||
+    t.starts_with("priv struct ") ||
+    t.starts_with("struct ") ||
+    t.starts_with("pub enum ") ||
+    t.starts_with("priv enum ") ||
+    t.starts_with("enum ") ||
+    t.starts_with("impl ") ||
+    t.starts_with("def ") ||
+    t.starts_with("class ") ||
+    t.starts_with("function ") ||
+    t.starts_with("export function ") ||
+    t.starts_with("export default ") ||
+    t.starts_with("export class ") ||
+    t.starts_with("export const ") ||
+    t.starts_with("func ") ||
+    t.starts_with("pub async fn ") ||
+    t.starts_with("async def ")
+}
+
+priv fn find_header_hint(data: [u8], spans: [LineSpan], new_start_1: u64) -> str {
+    if spans.len() == 0 || new_start_1 == 0 {
+        return ""
+    }
+    let idx: u64 = if new_start_1 <= spans.len() { new_start_1 - 1 } else { spans.len() - 1 }
+    let steps: u64 = 0
+    while steps < HEADER_SCAN_LIMIT {
+        let txt = line_text(data, spans[idx])
+        if is_decl_hint(txt) {
+            return txt.trim()
+        }
+        if idx == 0 {
+            break
+        }
+        idx -= 1
+        steps += 1
+    }
+    ""
+}
+
+/// Runs Myers O(ND) on `old_spans[old_off..old_off+n]` vs `new_spans[new_off..new_off+m]`.
+/// Falls back to a single bounded replace block when edit distance exceeds `MAX_EDIT_DISTANCE`.
+priv fn myers_inner(
+    old_data: [u8],
+    old_spans: [LineSpan],
+    old_off: u64,
+    n: u64,
+    new_data: [u8],
+    new_spans: [LineSpan],
+    new_off: u64,
+    m: u64,
+) -> Vec<EditOp> {
+    let ops: Vec<EditOp> = []
+    if n == 0 && m == 0 {
+        return ops
+    }
+    if n == 0 {
+        let j: u64 = 0
+        while j < m {
+            ops.push(EditOp { kind: .Insert, old_idx: old_off, new_idx: new_off + j })
+            j += 1
+        }
+        return ops
+    }
+    if m == 0 {
+        let i: u64 = 0
+        while i < n {
+            ops.push(EditOp { kind: .Delete, old_idx: old_off + i, new_idx: new_off })
+            i += 1
+        }
+        return ops
+    }
+
+    let max_d_bound = n + m
+    let max_d = if max_d_bound < MAX_EDIT_DISTANCE { max_d_bound } else { MAX_EDIT_DISTANCE }
+    let offset = max_d.to_i64()
+    let width = max_d * 2 + 1
+    let v: Vec<i64> = Vec.filled(width, 0i64)
+    let trace: Vec<Vec<i64>> = Vec.with_capacity(if max_d < 64 { max_d + 1 } else { 64 })
+
+    let n_i = n.to_i64()
+    let m_i = m.to_i64()
+    let found_d: i64 = -1
+    let d: u64 = 0
+
+    while d <= max_d {
+        // Save snapshot of v before modifying for distance d.
+        let snap: Vec<i64> = Vec.filled(d * 2 + 3, 0i64)
+        let di = d.to_i64()
+        let copy_k = -di - 1
+        while copy_k <= di + 1 {
+            let vi = copy_k + offset
+            if vi >= 0 && vi.to_u64() < width {
+                let si = copy_k + di + 1
+                snap[si.to_u64()] = v[vi.to_u64()]
+            }
+            copy_k += 1
+        }
+        trace.push(move snap)
+
+        let k = -di
+        while k <= di {
+            let ki = (k + offset).to_u64()
+            let x: i64 = 0
+            if k == -di || (k != di && v[ki - 1] < v[ki + 1]) {
+                x = v[ki + 1]
+            } else {
+                x = v[ki - 1] + 1
+            }
+            let y = x - k
+            while x >= 0 && y >= 0 && x < n_i && y < m_i &&
+                line_eq(old_data, old_spans[old_off + x.to_u64()], new_data, new_spans[new_off + y.to_u64()]) {
+                x += 1
+                y += 1
+            }
+            v[ki] = x
+            if x >= n_i && y >= m_i {
+                found_d = di
+                break
+            }
+            k += 2
+        }
+        if found_d >= 0 {
+            break
+        }
+        d += 1
+    }
+
+    if found_d < 0 {
+        // Rewrite exceeds MAX_EDIT_DISTANCE; emit bounded replacement block.
+        let i: u64 = 0
+        while i < n {
+            ops.push(EditOp { kind: .Delete, old_idx: old_off + i, new_idx: new_off })
+            i += 1
+        }
+        let j: u64 = 0
+        while j < m {
+            ops.push(EditOp { kind: .Insert, old_idx: old_off + n, new_idx: new_off + j })
+            j += 1
+        }
+        return ops
+    }
+
+    // Backtrack from (n, m) down to (0, 0).
+    let x = n_i
+    let y = m_i
+    let rev: Vec<EditOp> = Vec.with_capacity(n + m + 1)
+    let cur_d = found_d
+    while cur_d >= 0 {
+        let snap = trace[cur_d.to_u64()].view_of()
+        let k = x - y
+        let base = cur_d + 1
+        let prev_k: i64 = 0
+        if cur_d == 0 {
+            prev_k = 0
+        } else if k == -cur_d || (k != cur_d && snap[(k - 1 + base).to_u64()] < snap[(k + 1 + base).to_u64()]) {
+            prev_k = k + 1
+        } else {
+            prev_k = k - 1
+        }
+        let prev_x = if cur_d == 0 { 0i64 } else { snap[(prev_k + base).to_u64()] }
+        let prev_y = prev_x - prev_k
+
+        while x > prev_x && y > prev_y {
+            x -= 1
+            y -= 1
+            rev.push(EditOp { kind: .Equal, old_idx: old_off + x.to_u64(), new_idx: new_off + y.to_u64() })
+        }
+
+        if cur_d > 0 {
+            if x == prev_x {
+                y -= 1
+                rev.push(EditOp { kind: .Insert, old_idx: old_off + x.to_u64(), new_idx: new_off + y.to_u64() })
+            } else {
+                x -= 1
+                rev.push(EditOp { kind: .Delete, old_idx: old_off + x.to_u64(), new_idx: new_off + y.to_u64() })
+            }
+        }
+        cur_d -= 1
+    }
+
+    let r = rev.len()
+    while r > 0 {
+        r -= 1
+        ops.push(rev[r])
+    }
+    ops
+}
+
+priv fn make_diff_line(old_data: [u8], old_spans: [LineSpan], new_data: [u8], new_spans: [LineSpan], op: EditOp) -> DiffLine {
+    match op.kind {
+        .Equal => DiffLine {
+            kind: .Equal,
+            old_line: op.old_idx + 1,
+            new_line: op.new_idx + 1,
+            text: line_text(new_data, new_spans[op.new_idx]),
+        }
+        .Delete => DiffLine {
+            kind: .Delete,
+            old_line: op.old_idx + 1,
+            new_line: 0,
+            text: line_text(old_data, old_spans[op.old_idx]),
+        }
+        .Insert => DiffLine {
+            kind: .Insert,
+            old_line: 0,
+            new_line: op.new_idx + 1,
+            text: line_text(new_data, new_spans[op.new_idx]),
+        }
+    }
+}
+
+/// Computes unified diff hunks between `old_data` and `new_data` with `context` lines around edits.
+pub fn diff_bytes(old_data: [u8], new_data: [u8], context: u64) -> Vec<Hunk> {
+    let hunks: Vec<Hunk> = []
+    if old_data.len() == new_data.len() && fnv1a_64(old_data) == fnv1a_64(new_data) && bytes_equal(old_data, new_data) {
+        return hunks
+    }
+
+    let old_spans = split_lines(old_data)
+    let new_spans = split_lines(new_data)
+    let old_len = old_spans.len()
+    let new_len = new_spans.len()
+
+    // Trim common prefix.
+    let prefix: u64 = 0
+    while prefix < old_len && prefix < new_len &&
+        line_eq(old_data, old_spans[prefix], new_data, new_spans[prefix]) {
+        prefix += 1
+    }
+
+    // Trim common suffix without crossing prefix.
+    let suffix: u64 = 0
+    while prefix + suffix < old_len && prefix + suffix < new_len &&
+        line_eq(old_data, old_spans[old_len - 1 - suffix], new_data, new_spans[new_len - 1 - suffix]) {
+        suffix += 1
+    }
+
+    let inner_old = old_len - prefix - suffix
+    let inner_new = new_len - prefix - suffix
+    if inner_old == 0 && inner_new == 0 {
+        return hunks
+    }
+
+    let inner_ops = myers_inner(
+        old_data, old_spans.view_of(), prefix, inner_old,
+        new_data, new_spans.view_of(), prefix, inner_new,
+    )
+
+    // Build full edit list only over the slice containing context around inner edits.
+    let lead_start = if prefix > context { prefix - context } else { 0 }
+    let tail_end = if suffix < context { suffix } else { context }
+
+    let all_ops: Vec<EditOp> = Vec.with_capacity((prefix - lead_start) + inner_ops.len() + tail_end)
+    let p = lead_start
+    while p < prefix {
+        all_ops.push(EditOp { kind: .Equal, old_idx: p, new_idx: p })
+        p += 1
+    }
+    for op in inner_ops {
+        all_ops.push(op)
+    }
+    let s: u64 = 0
+    while s < tail_end {
+        all_ops.push(EditOp {
+            kind: .Equal,
+            old_idx: old_len - suffix + s,
+            new_idx: new_len - suffix + s,
+        })
+        s += 1
+    }
+
+    // Group non-equal edit indices into hunks separated by at most 2 * context Equal lines.
+    let total = all_ops.len()
+    let i: u64 = 0
+    while i < total {
+        if all_ops[i].kind == .Equal {
+            i += 1
+            continue
+        }
+        let h_start = if i > context { i - context } else { 0 }
+        let last_change = i
+        let j = i + 1
+        while j < total {
+            if all_ops[j].kind != .Equal {
+                last_change = j
+            } else if j - last_change > context * 2 {
+                break
+            }
+            j += 1
+        }
+        let h_end = if last_change + context + 1 < total { last_change + context + 1 } else { total }
+
+        let lines: Vec<DiffLine> = Vec.with_capacity(h_end - h_start)
+        let old_count: u64 = 0
+        let new_count: u64 = 0
+        let old_start: u64 = 0
+        let new_start: u64 = 0
+        let have_old = false
+        let have_new = false
+
+        let k = h_start
+        while k < h_end {
+            let op = all_ops[k]
+            let dl = make_diff_line(old_data, old_spans.view_of(), new_data, new_spans.view_of(), op)
+            match op.kind {
+                .Equal => {
+                    if !have_old {
+                        old_start = op.old_idx + 1
+                        have_old = true
+                    }
+                    if !have_new {
+                        new_start = op.new_idx + 1
+                        have_new = true
+                    }
+                    old_count += 1
+                    new_count += 1
+                }
+                .Delete => {
+                    if !have_old {
+                        old_start = op.old_idx + 1
+                        have_old = true
+                    }
+                    old_count += 1
+                }
+                .Insert => {
+                    if !have_new {
+                        new_start = op.new_idx + 1
+                        have_new = true
+                    }
+                    new_count += 1
+                }
+            }
+            lines.push(move dl)
+            k += 1
+        }
+
+        if !have_old {
+            old_start = if all_ops[h_start].old_idx < old_len { all_ops[h_start].old_idx + 1 } else { old_len }
+        }
+        if !have_new {
+            new_start = if all_ops[h_start].new_idx < new_len { all_ops[h_start].new_idx + 1 } else { new_len }
+        }
+
+        let hint = find_header_hint(new_data, new_spans.view_of(), new_start)
+        hunks.push(Hunk {
+            old_start: old_start,
+            old_count: old_count,
+            new_start: new_start,
+            new_count: new_count,
+            header_hint: hint,
+            lines: move lines,
+        })
+        i = h_end
+    }
+    hunks
+}
+
+/// Builds a complete `FileDiff` summary (including structural changes) for a pair of file contents.
+pub fn diff_files(
+    old_path: str,
+    new_path: str,
+    old_data: [u8],
+    new_data: [u8],
+    status_hint: FileStatus,
+    context: u64,
+) -> FileDiff {
+    let identical = old_data.len() == new_data.len() && bytes_equal(old_data, new_data)
+    let bin = is_binary(old_data) || is_binary(new_data)
+
+    if identical {
+        let h = fnv1a_64(old_data)
+        let final_status = if status_hint == .Renamed { FileStatus.Renamed } else { FileStatus.Unchanged }
+        return FileDiff {
+            old_path: old_path.clone(),
+            new_path: new_path.clone(),
+            status: final_status,
+            is_binary: bin,
+            added: 0,
+            deleted: 0,
+            old_hash: h,
+            new_hash: h,
+            hunks: [],
+            structural: [],
+        }
+    }
+
+    let old_hash = fnv1a_64(old_data)
+    let new_hash = fnv1a_64(new_data)
+    let final_status = match status_hint {
+        .Unchanged => FileStatus.Modified
+        _ => status_hint
+    }
+
+    if bin {
+        return FileDiff {
+            old_path: old_path.clone(),
+            new_path: new_path.clone(),
+            status: final_status,
+            is_binary: true,
+            added: 0,
+            deleted: 0,
+            old_hash: old_hash,
+            new_hash: new_hash,
+            hunks: [],
+            structural: [],
+        }
+    }
+
+    let hunks = diff_bytes(old_data, new_data, context)
+    let hint_path = if !new_path.is_empty() { new_path } else { old_path }
+    let structural = diff_structure(old_data, new_data, hint_path)
+    let added: u64 = 0
+    let deleted: u64 = 0
+    for h in hunks {
+        for ln in h.lines {
+            match ln.kind {
+                .Insert => added += 1
+                .Delete => deleted += 1
+                .Equal => {}
+            }
+        }
+    }
+
+    FileDiff {
+        old_path: old_path.clone(),
+        new_path: new_path.clone(),
+        status: final_status,
+        is_binary: false,
+        added: added,
+        deleted: deleted,
+        old_hash: old_hash,
+        new_hash: new_hash,
+        hunks: move hunks,
+        structural: move structural,
+    }
+}
+
+/// Returns `true` if `new_line` (1-based) falls within any hunk's new range +/- `margin`.
+pub fn is_line_in_hunks(hunks: [Hunk], new_line: u64, margin: u64) -> bool {
+    hunk_for_line(hunks, new_line, margin).is_some()
+}
+
+/// Returns the index of the first hunk covering `new_line` (1-based) +/- `margin`.
+pub fn hunk_for_line(hunks: [Hunk], new_line: u64, margin: u64) -> Option<u64> {
+    if new_line == 0 {
+        return .None
+    }
+    let idx: u64 = 0
+    while idx < hunks.len() {
+        let h = hunks[idx]
+        let lo = if h.new_start > margin { h.new_start - margin } else { 1 }
+        let span = if h.new_count == 0 { 1 } else { h.new_count }
+        let hi = h.new_start + span - 1 + margin
+        if new_line >= lo && new_line <= hi {
+            return .Some(idx)
+        }
+        idx += 1
+    }
+    .None
+}
+
+/// Returns sorted, deduplicated 1-based line numbers whose changed regions overlap between `a` and `b`.
+pub fn hunks_overlap(a: [Hunk], b: [Hunk]) -> Vec<u64> {
+    let lines: Vec<u64> = []
+    let seen: Set<u64> = Set.new()
+    for ha in a {
+        for la in ha.lines {
+            if la.kind != .Insert && la.kind != .Delete {
+                continue
+            }
+            let pos = if la.kind == .Insert { la.new_line } else { la.old_line }
+            if pos == 0 {
+                continue
+            }
+            for hb in b {
+                let lo = if hb.new_start > 0 { hb.new_start } else { 1 }
+                let span = if hb.new_count == 0 { 1 } else { hb.new_count }
+                let hi = lo + span - 1
+                let olo = if hb.old_start > 0 { hb.old_start } else { 1 }
+                let ospan = if hb.old_count == 0 { 1 } else { hb.old_count }
+                let ohi = olo + ospan - 1
+                if (pos >= lo && pos <= hi) || (pos >= olo && pos <= ohi) {
+                    if !seen.contains(pos) {
+                        seen.insert(pos)
+                        lines.push(pos)
+                    }
+                    break
+                }
+            }
+        }
+    }
+    lines.sort()
+    lines
+}

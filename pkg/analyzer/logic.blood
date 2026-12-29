@@ -1,0 +1,677 @@
+/// Logic, duplicate-symbol, unreachable-code, signature-arity, and Blood `mut`-argument checks.
+namespace analyzer
+
+priv fn is_lc_ident_start(b: u8) -> bool {
+    (b >= 65u8 && b <= 90u8) ||
+    (b >= 97u8 && b <= 122u8) ||
+    b == 95u8
+}
+
+priv fn is_lc_ident(b: u8) -> bool {
+    is_lc_ident_start(b) || (b >= 48u8 && b <= 57u8)
+}
+
+priv fn is_lc_ws(b: u8) -> bool {
+    b == 32u8 || b == 9u8 || b == 13u8
+}
+
+priv fn line_indent(b: [u8]) -> u64 {
+    let n: u64 = 0
+    let i: u64 = 0
+    while i < b.len() {
+        if b[i] == 32u8 { n += 1 }
+        else if b[i] == 9u8 { n += 4 }
+        else { break }
+        i += 1
+    }
+    n
+}
+
+priv fn should_check_line(hunks: [diffcore.Hunk], line_1: u64) -> bool {
+    if hunks.len() == 0 {
+        return true
+    }
+    for h in hunks {
+        if line_1 < h.new_start || line_1 > h.new_start + h.new_count + 1 {
+            continue
+        }
+        for ln in h.lines {
+            if ln.kind == .Insert && ln.new_line == line_1 {
+                return true
+            }
+        }
+    }
+    false
+}
+
+priv fn snip_line(data: [u8], spans: [diffcore.LineSpan], line_1: u64) -> str {
+    if line_1 == 0 || line_1 > spans.len() {
+        return ""
+    }
+    let s = diffcore.line_text(data, spans[line_1 - 1]).trim()
+    if s.len() <= 140 {
+        s
+    } else {
+        let cut = s.floor_char_boundary(140)
+        s[0..cut].clone()
+    }
+}
+
+priv fn strip_code_line(line: [u8], lang: Lang) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(line.len())
+    let is_hash = lang == .Python || lang == .Toml
+    let i: u64 = 0
+    while i < line.len() {
+        let b = line[i]
+        if is_hash && b == 35u8 {
+            break
+        }
+        if !is_hash && b == 47u8 && i + 1 < line.len() && line[i + 1] == 47u8 {
+            break
+        }
+        if b == 34u8 {
+            out.push_byte(32u8)
+            i += 1
+            while i < line.len() && line[i] != 34u8 {
+                if line[i] == 92u8 && i + 1 < line.len() { i += 2 } else { i += 1 }
+            }
+            if i < line.len() { i += 1 }
+            out.push_byte(32u8)
+            continue
+        }
+        out.push_byte(b)
+        i += 1
+    }
+    out
+}
+
+priv fn is_simple_ident_token(s: str) -> bool {
+    let b: [u8] = s
+    if b.len() == 0 || !is_lc_ident_start(b[0]) {
+        return false
+    }
+    let i: u64 = 1
+    while i < b.len() {
+        if !is_lc_ident(b[i]) {
+            return false
+        }
+        i += 1
+    }
+    s != "true" && s != "false" && s != "None" && s != "Some" && s != "null"
+}
+
+priv fn is_terminating_stmt(trimmed: str) -> bool {
+    let b: [u8] = trimmed
+    if b.len() == 0 {
+        return false
+    }
+    // Exclude inline block endings or match arms or expressions continuing with `{`.
+    if trimmed.ends_with("{") || trimmed.ends_with(",") || trimmed.ends_with("||") || trimmed.ends_with("&&") {
+        return false
+    }
+    trimmed == "break" ||
+    trimmed == "continue" ||
+    trimmed.starts_with("return ") ||
+    trimmed == "return" ||
+    trimmed.starts_with("return;") ||
+    trimmed.starts_with("break;") ||
+    trimmed.starts_with("continue;") ||
+    trimmed.starts_with("fail ")
+}
+
+priv fn check_ident_op_ident(
+    rel_path: str,
+    code_bytes: [u8],
+    line_1: u64,
+    snippet: str,
+    mut out: Vec<Finding>,
+) {
+    let i: u64 = 0
+    let n = code_bytes.len()
+    while i < n {
+        // Check `== NaN` / `!= NaN`
+        if i + 2 <= n && (code_bytes[i] == 61u8 || code_bytes[i] == 33u8) && code_bytes[i + 1] == 61u8 {
+            let j = i + 2
+            while j < n && is_lc_ws(code_bytes[j]) { j += 1 }
+            if j + 3 <= n && code_bytes[j] == 78u8 && code_bytes[j + 1] == 97u8 && code_bytes[j + 2] == 78u8 {
+                let after = j + 3
+                if after >= n || !is_lc_ident(code_bytes[after]) {
+                    out.push(Finding {
+                        code: "FLOAT_NAN_EQ",
+                        severity: .Error,
+                        file: rel_path.clone(),
+                        line: line_1,
+                        col: i + 1,
+                        message: "Comparing against `NaN` with `==`/`!=` is always false/true under IEEE 754",
+                        snippet: snippet.clone(),
+                        suggested_fix: "Use `.is_nan()` (e.g. `x.is_nan()` or `Number.isNaN(x)` / `math.isnan(x)`)",
+                        cause: RootCause.new(
+                            .IntroducedInDiff,
+                            rel_path,
+                            line_1,
+                            "NaN",
+                            "IEEE 754 NaN equality comparison at $rel_path:$line_1",
+                        ),
+                    })
+                    return
+                }
+            }
+        }
+
+        if is_lc_ident_start(code_bytes[i]) {
+            let prev_ok = i == 0 || (!is_lc_ident(code_bytes[i - 1]) && code_bytes[i - 1] != 46u8)
+            let start = i
+            let end = i + 1
+            while end < n && is_lc_ident(code_bytes[end]) {
+                end += 1
+            }
+            if prev_ok {
+                let lhs = std.text.from_utf8_lossy(code_bytes[start..end])
+                // Ignore `let x = x` shadowing or `foo: x = x`.
+                let before_s = std.text.from_utf8_lossy(code_bytes[0..start]).trim()
+                let is_let_bind = before_s.ends_with("let") || before_s.ends_with("const") || before_s.ends_with("var") || before_s.ends_with(",") || before_s.ends_with("{")
+                let k = end
+                while k < n && is_lc_ws(code_bytes[k]) { k += 1 }
+                if k < n {
+                    // Two-char comparison ops: ==, !=
+                    if (code_bytes[k] == 61u8 || code_bytes[k] == 33u8) && k + 1 < n && code_bytes[k + 1] == 61u8 {
+                        let op = if code_bytes[k] == 61u8 { "==" } else { "!=" }
+                        let r = k + 2
+                        while r < n && is_lc_ws(code_bytes[r]) { r += 1 }
+                        if r < n && is_lc_ident_start(code_bytes[r]) {
+                            let r_end = r + 1
+                            while r_end < n && is_lc_ident(code_bytes[r_end]) { r_end += 1 }
+                            let rhs_after_ok = r_end >= n || (code_bytes[r_end] != 46u8 && code_bytes[r_end] != 40u8 && code_bytes[r_end] != 91u8)
+                            if rhs_after_ok {
+                                let rhs = std.text.from_utf8_lossy(code_bytes[r..r_end])
+                                if rhs == lhs && is_simple_ident_token(lhs) {
+                                    out.push(Finding {
+                                        code: "REDUNDANT_COMPARISON",
+                                        severity: .Error,
+                                        file: rel_path.clone(),
+                                        line: line_1,
+                                        col: start + 1,
+                                        message: "Redundant comparison `$lhs $op $rhs` always evaluates to a constant",
+                                        snippet: snippet.clone(),
+                                        suggested_fix: "Check whether the right-hand side was meant to be a different variable or `.is_nan()`",
+                                        cause: RootCause.new(
+                                            .IntroducedInDiff,
+                                            rel_path,
+                                            line_1,
+                                            lhs,
+                                            "Self-comparison `$lhs $op $rhs` at $rel_path:$line_1",
+                                        ),
+                                    })
+                                    return
+                                }
+                            }
+                        }
+                    } else if (code_bytes[k] == 60u8 || code_bytes[k] == 62u8) && (k + 1 >= n || (code_bytes[k + 1] != 61u8 && code_bytes[k + 1] != code_bytes[k])) {
+                        let op = if code_bytes[k] == 60u8 { "<" } else { ">" }
+                        let r = k + 1
+                        while r < n && is_lc_ws(code_bytes[r]) { r += 1 }
+                        if r < n && is_lc_ident_start(code_bytes[r]) {
+                            let r_end = r + 1
+                            while r_end < n && is_lc_ident(code_bytes[r_end]) { r_end += 1 }
+                            let rhs_after_ok = r_end >= n || (code_bytes[r_end] != 46u8 && code_bytes[r_end] != 40u8 && code_bytes[r_end] != 91u8)
+                            if rhs_after_ok {
+                                let rhs = std.text.from_utf8_lossy(code_bytes[r..r_end])
+                                if rhs == lhs && is_simple_ident_token(lhs) {
+                                    out.push(Finding {
+                                        code: "REDUNDANT_COMPARISON",
+                                        severity: .Error,
+                                        file: rel_path.clone(),
+                                        line: line_1,
+                                        col: start + 1,
+                                        message: "Redundant comparison `$lhs $op $rhs` is always false",
+                                        snippet: snippet.clone(),
+                                        suggested_fix: "Compare `$lhs` against the intended distinct variable or bound",
+                                        cause: RootCause.new(
+                                            .IntroducedInDiff,
+                                            rel_path,
+                                            line_1,
+                                            lhs,
+                                            "Self-comparison `$lhs $op $rhs` at $rel_path:$line_1",
+                                        ),
+                                    })
+                                    return
+                                }
+                            }
+                        }
+                    } else if code_bytes[k] == 61u8 && !is_let_bind && (k + 1 >= n || (code_bytes[k + 1] != 61u8 && code_bytes[k + 1] != 62u8)) {
+                        // Assignment `ident = ident` (skip `==`, `=>`, and `field: x`).
+                        let r = k + 1
+                        while r < n && is_lc_ws(code_bytes[r]) { r += 1 }
+                        if r < n && is_lc_ident_start(code_bytes[r]) {
+                            let r_end = r + 1
+                            while r_end < n && is_lc_ident(code_bytes[r_end]) { r_end += 1 }
+                            // Ensure RHS ends cleanly (not `x = x + 1`, `x = x.foo()`, `x = x[i]`).
+                            let tail = std.text.from_utf8_lossy(code_bytes[r_end..n]).trim()
+                            if tail.is_empty() || tail == ";" {
+                                let rhs = std.text.from_utf8_lossy(code_bytes[r..r_end])
+                                if rhs == lhs && is_simple_ident_token(lhs) {
+                                    out.push(Finding {
+                                        code: "SELF_ASSIGNMENT",
+                                        severity: .Error,
+                                        file: rel_path.clone(),
+                                        line: line_1,
+                                        col: start + 1,
+                                        message: "Self-assignment `$lhs = $rhs` is a no-op (possible typo)",
+                                        snippet: snippet.clone(),
+                                        suggested_fix: "Assign the intended source expression to `$lhs` or remove the dead statement",
+                                        cause: RootCause.new(
+                                            .IntroducedInDiff,
+                                            rel_path,
+                                            line_1,
+                                            lhs,
+                                            "Variable `$lhs` is assigned to itself at $rel_path:$line_1",
+                                        ),
+                                    })
+                                    return
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            i = end
+            continue
+        }
+        i += 1
+    }
+}
+
+/// Runs logic and duplicate-symbol checks on `data`.
+/// Checks all lines when `hunks` is empty (e.g. snippet mode), or newly inserted lines otherwise.
+pub fn scan_logic_and_types(
+    rel_path: str,
+    data: [u8],
+    hunks: [diffcore.Hunk],
+    blocks: [diffcore.SymbolBlock],
+) -> Vec<Finding> {
+    let out: Vec<Finding> = []
+    if data.len() == 0 || diffcore.is_binary(data) {
+        return out
+    }
+    let lang = detect_lang(rel_path)
+    if lang == .Json || lang == .Toml || lang == .Other {
+        return out
+    }
+    let spans = diffcore.split_lines(data)
+
+    // 1. Duplicate declarations in the same file (skip `impl` blocks and methods).
+    let seen_decl: Map<str, u64> = Map.new()
+    for blk in blocks {
+        if blk.kind == "impl" || blk.name.len() < 2 {
+            continue
+        }
+        let key = "${blk.kind}::${blk.name}"
+        match seen_decl.get_view(key) {
+            .Some(first_line) => {
+                out.push(Finding {
+                    code: "DUPLICATE_SYMBOL",
+                    severity: .Error,
+                    file: rel_path.clone(),
+                    line: blk.start_line,
+                    col: 1,
+                    message: "Duplicate ${blk.kind} declaration `${blk.name}` (first declared at line $first_line)",
+                    snippet: snip_line(data, spans.view_of(), blk.start_line),
+                    suggested_fix: "Rename or remove the duplicate `${blk.name}` declaration",
+                    cause: RootCause.new(
+                        .IntroducedInDiff,
+                        rel_path,
+                        first_line,
+                        blk.name,
+                        "First declaration of `${blk.name}` is at $rel_path:$first_line",
+                    ),
+                })
+            }
+            .None => seen_decl.insert(key, blk.start_line)
+        }
+    }
+
+    // 2. Per-line logic traps and unreachable code.
+    let prev_term_indent: i64 = -1i64
+    let prev_term_line: u64 = 0
+    let li: u64 = 0
+    while li < spans.len() {
+        let sp = spans[li]
+        let line_1 = li + 1
+        let raw_slice = data[sp.start..sp.end]
+        let cleaned = strip_code_line(raw_slice, lang)
+        let cleaned_str = (cleaned.to_str() ?? "")
+        let trimmed = cleaned_str.trim()
+        let ind = line_indent(raw_slice).to_i64()
+
+        if trimmed.is_empty() {
+            li += 1
+            continue
+        }
+
+        if prev_term_indent >= 0i64 {
+            let closes_block = trimmed.starts_with("}") || trimmed.starts_with(")") || trimmed.starts_with("case ") || trimmed.starts_with("default:") || trimmed.starts_with("else") || trimmed.starts_with("elif ") || trimmed.starts_with("except") || trimmed.starts_with("finally") || trimmed.starts_with("catch")
+            if !closes_block && ind == prev_term_indent && should_check_line(hunks, line_1) {
+                // Skip match arms like `.Some(x) => ...` or `"a" => ...`
+                if !trimmed.contains("=>") {
+                    out.push(Finding {
+                        code: "UNREACHABLE_CODE",
+                        severity: .Warning,
+                        file: rel_path.clone(),
+                        line: line_1,
+                        col: 1,
+                        message: "Statement may be unreachable after terminating statement at line $prev_term_line",
+                        snippet: snip_line(data, spans.view_of(), line_1),
+                        suggested_fix: "Remove unreachable code or move it before the control-flow exit at line $prev_term_line",
+                        cause: RootCause.new(
+                            .IntroducedInDiff,
+                            rel_path,
+                            prev_term_line,
+                            "",
+                            "Preceding unconditional exit is at $rel_path:$prev_term_line",
+                        ),
+                    })
+                }
+            }
+            prev_term_indent = -1i64
+        }
+
+        if should_check_line(hunks, line_1) {
+            check_ident_op_ident(
+                rel_path,
+                cleaned.view_of(),
+                line_1,
+                snip_line(data, spans.view_of(), line_1),
+                mut out,
+            )
+        }
+
+        if is_terminating_stmt(trimmed) {
+            prev_term_indent = ind
+            prev_term_line = line_1
+        }
+        li += 1
+    }
+
+    out
+}
+
+priv fn parse_call_args(data: [u8], open_paren: u64) -> Option<Vec<str>> {
+    if open_paren >= data.len() || data[open_paren] != 40u8 {
+        return .None
+    }
+    let args: Vec<str> = []
+    let i = open_paren + 1
+    let p_depth: u64 = 0
+    let b_depth: u64 = 0
+    let c_depth: u64 = 0
+    let seg_start = i
+    let has_tok = false
+    let found_close = false
+
+    while i < data.len() {
+        let ch = data[i]
+        if ch == 34u8 {
+            has_tok = true
+            i += 1
+            while i < data.len() && data[i] != 34u8 {
+                if data[i] == 92u8 && i + 1 < data.len() { i += 2 } else { i += 1 }
+            }
+            if i < data.len() { i += 1 }
+            continue
+        }
+        if ch == 40u8 {
+            p_depth += 1
+            has_tok = true
+        } else if ch == 41u8 {
+            if p_depth == 0 {
+                if has_tok {
+                    args.push(std.text.from_utf8_lossy(data[seg_start..i]).trim())
+                }
+                found_close = true
+                break
+            }
+            p_depth -= 1
+            has_tok = true
+        } else if ch == 91u8 {
+            b_depth += 1
+            has_tok = true
+        } else if ch == 93u8 && b_depth > 0 {
+            b_depth -= 1
+            has_tok = true
+        } else if ch == 123u8 {
+            c_depth += 1
+            has_tok = true
+        } else if ch == 125u8 && c_depth > 0 {
+            c_depth -= 1
+            has_tok = true
+        } else if ch == 44u8 && p_depth == 0 && b_depth == 0 && c_depth == 0 {
+            if has_tok {
+                args.push(std.text.from_utf8_lossy(data[seg_start..i]).trim())
+            }
+            seg_start = i + 1
+            has_tok = false
+        } else if !is_lc_ws(ch) && ch != 10u8 {
+            has_tok = true
+        }
+        i += 1
+    }
+    if found_close { .Some(move args) } else { .None }
+}
+
+priv fn find_call_sites(data: [u8], lang: Lang, name: str) -> Vec<(u64, u64, Vec<str>, bool)> {
+    let sites: Vec<(u64, u64, Vec<str>, bool)> = []
+    let nb: [u8] = name
+    if nb.len() == 0 {
+        return sites
+    }
+    let is_hash = lang == .Python || lang == .Toml
+    let line: u64 = 1
+    let col: u64 = 1
+    let i: u64 = 0
+    let n = data.len()
+
+    while i < n {
+        let b = data[i]
+        if b == 10u8 {
+            line += 1
+            col = 1
+            i += 1
+            continue
+        }
+        if is_hash && b == 35u8 {
+            while i < n && data[i] != 10u8 { i += 1 }
+            continue
+        }
+        if !is_hash && b == 47u8 && i + 1 < n && data[i + 1] == 47u8 {
+            while i < n && data[i] != 10u8 { i += 1 }
+            continue
+        }
+        if b == 34u8 {
+            i += 1
+            col += 1
+            while i < n && data[i] != 34u8 {
+                if data[i] == 92u8 && i + 1 < n {
+                    if data[i + 1] == 10u8 { line += 1; col = 1 } else { col += 2 }
+                    i += 2
+                } else {
+                    if data[i] == 10u8 { line += 1; col = 1 } else { col += 1 }
+                    i += 1
+                }
+            }
+            if i < n { i += 1; col += 1 }
+            continue
+        }
+        if i + nb.len() < n && b == nb[0] {
+            let prev_ok = i == 0 || !is_lc_ident(data[i - 1])
+            let after = i + nb.len()
+            if prev_ok && data[after] == 40u8 {
+                let matched = true
+                let j: u64 = 1
+                while j < nb.len() {
+                    if data[i + j] != nb[j] {
+                        matched = false
+                        break
+                    }
+                    j += 1
+                }
+                if matched {
+                    // Check if preceded by a declaration keyword (`fn `, `def `, etc.).
+                    let back = i
+                    while back > 0 && is_lc_ws(data[back - 1]) { back -= 1 }
+                    let is_decl = false
+                    if back >= 2 && data[back - 2] == 102u8 && data[back - 1] == 110u8 {
+                        is_decl = true
+                    } else if back >= 3 && data[back - 3] == 100u8 && data[back - 2] == 101u8 && data[back - 1] == 102u8 {
+                        is_decl = true
+                    } else if back >= 4 && data[back - 4] == 102u8 && data[back - 3] == 117u8 && data[back - 2] == 110u8 && data[back - 1] == 99u8 {
+                        is_decl = true
+                    } else if back >= 8 && std.text.from_utf8_lossy(data[back - 8..back]) == "function" {
+                        is_decl = true
+                    }
+                    if !is_decl {
+                        let is_dot = i > 0 && data[i - 1] == 46u8
+                        if parse_call_args(data, after) is .Some(args) {
+                            sites.push((line, col, move args, is_dot))
+                        }
+                    }
+                }
+            }
+        }
+        i += 1
+        col += 1
+    }
+    sites
+}
+
+/// Checks call sites across `files` for:
+/// 1. `SIGNATURE_ARITY_MISMATCH`: calls matching a signature-changed function with wrong arg count.
+/// 2. `BLOOD_MISSING_MUT_ARG`: Blood calls missing `mut` at a parameter index requiring `mut`.
+pub fn check_signature_and_mut_callsites(
+    diffs: [diffcore.FileDiff],
+    files: Map<str, std.bytes.Bytes>,
+    blood_mut_sigs: [diffcore.SymbolBlock],
+) -> Vec<Finding> {
+    let out: Vec<Finding> = []
+    if files.len() == 0 {
+        return out
+    }
+    let keys = files.keys_view()
+
+    // 1. Arity mismatch from structural SignatureChanged diffs.
+    for fd in diffs {
+        if fd.is_binary || fd.structural.len() == 0 {
+            continue
+        }
+        let src_file = if !fd.new_path.is_empty() { fd.new_path } else { fd.old_path }
+        for sc in fd.structural {
+            if sc.kind != .SignatureChanged {
+                continue
+            }
+            if sc.old_params < 0i64 || sc.new_params < 0i64 || sc.old_params == sc.new_params {
+                continue
+            }
+            if sc.new_name.len() < 3 || sc.new_name == "main" || sc.new_name == "new" {
+                continue
+            }
+            for path in keys {
+                let lang = detect_lang(path)
+                if lang == .Json || lang == .Toml || lang == .Other {
+                    continue
+                }
+                let bytes = match files.get_view(path) {
+                    .Some(b) => b
+                    .None => continue
+                }
+                let data = bytes.view_of()
+                if diffcore.is_binary(data) {
+                    continue
+                }
+                let spans = diffcore.split_lines(data)
+                let sites = find_call_sites(data, lang, sc.new_name)
+                for (ln, cl, args, is_dot) in sites {
+                    let got = args.len().to_i64()
+                    // Skip dot-calls when receiver accounts for -1 arg (e.g. `x.foo(a)` for `fn foo(self, a)`).
+                    if is_dot && got == sc.new_params - 1i64 {
+                        continue
+                    }
+                    if got != sc.new_params {
+                        out.push(Finding {
+                            code: "SIGNATURE_ARITY_MISMATCH",
+                            severity: .Error,
+                            file: path.clone(),
+                            line: ln,
+                            col: cl,
+                            message: "Call to `${sc.new_name}` passes $got argument(s), expected ${sc.new_params} (changed from ${sc.old_params} at $src_file:${sc.new_line})",
+                            snippet: snip_line(data, spans.view_of(), ln),
+                            suggested_fix: "Update call site to match new signature: `${sc.new_sig}`",
+                            cause: RootCause.new(
+                                .CausedByRemovedSymbol,
+                                src_file,
+                                sc.new_line,
+                                sc.new_name,
+                                "Signature of `${sc.new_name}` changed from ${sc.old_params} to ${sc.new_params} params at $src_file:${sc.new_line}",
+                            ),
+                        })
+                    }
+                }
+            }
+        }
+    }
+
+    // 2. Missing `mut` at Blood call sites.
+    for sig in blood_mut_sigs {
+        if sig.mut_param_indices.len() == 0 || sig.params_count <= 0i64 || sig.name.len() < 3 {
+            continue
+        }
+        for path in keys {
+            if detect_lang(path) != .Blood {
+                continue
+            }
+            let bytes = match files.get_view(path) {
+                .Some(b) => b
+                .None => continue
+            }
+            let data = bytes.view_of()
+            if diffcore.is_binary(data) {
+                continue
+            }
+            let spans = diffcore.split_lines(data)
+            let sites = find_call_sites(data, .Blood, sig.name)
+            for (ln, cl, args, is_dot) in sites {
+                // Only check exact argument-count matches to avoid method/receiver false positives.
+                if is_dot || args.len().to_i64() != sig.params_count {
+                    continue
+                }
+                for mi in sig.mut_param_indices {
+                    if mi >= args.len() {
+                        continue
+                    }
+                    let arg = args[mi].trim()
+                    if arg.is_empty() || arg.starts_with("mut ") || arg.starts_with("mut\t") {
+                        continue
+                    }
+                    let p_num = mi + 1
+                    out.push(Finding {
+                        code: "BLOOD_MISSING_MUT_ARG",
+                        severity: .Error,
+                        file: path.clone(),
+                        line: ln,
+                        col: cl,
+                        message: "Missing `mut` on argument #$p_num (`$arg`) in call to `${sig.name}`",
+                        snippet: snip_line(data, spans.view_of(), ln),
+                        suggested_fix: "Prefix argument #$p_num with `mut`: `mut $arg` (Blood requires `mut` at call sites)",
+                        cause: RootCause.new(
+                            .IntroducedInDiff,
+                            path,
+                            ln,
+                            sig.name,
+                            "Callee `${sig.name}` requires `mut` on parameter #$p_num (`${sig.signature}`)",
+                        ),
+                    })
+                }
+            }
+        }
+    }
+
+    out
+}

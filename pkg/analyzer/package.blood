@@ -1,0 +1,7 @@
+/// `analyzer`: pure-Blood static error scanner, Blood trap checks, symbol breakage, and root-cause attribution.
+Package {
+    name: "analyzer"
+    version: "0.1.0"
+    caps: []
+    deps: [Dep { name: "diffcore" }]
+}

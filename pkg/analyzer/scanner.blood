@@ -1,0 +1,1035 @@
+/// Single-pass static scanner for syntax/delimiter errors, merge conflicts, JSON validity,
+/// debug leftovers, and Blood v0.0.26 traps. Operates strictly on `[u8]` byte slices.
+namespace analyzer
+
+@derive(Copy, std.Eq)
+priv struct OpenDelim {
+    priv ch: u8
+    priv line: u64
+    priv col: u64
+}
+
+priv fn is_ident_byte(b: u8) -> bool {
+    (b >= 65u8 && b <= 90u8) ||
+    (b >= 97u8 && b <= 122u8) ||
+    (b >= 48u8 && b <= 57u8) ||
+    b == 95u8
+}
+
+priv fn is_ident_start(b: u8) -> bool {
+    (b >= 65u8 && b <= 90u8) ||
+    (b >= 97u8 && b <= 122u8) ||
+    b == 95u8
+}
+
+priv fn is_ws(b: u8) -> bool {
+    b == 32u8 || b == 9u8 || b == 13u8
+}
+
+priv fn matching_close(open: u8) -> u8 {
+    if open == 40u8 { 41u8 }        // ( -> )
+    else if open == 91u8 { 93u8 }   // [ -> ]
+    else { 125u8 }                  // { -> }
+}
+
+priv fn delim_name(b: u8) -> str {
+    if b == 40u8 { "(" }
+    else if b == 41u8 { ")" }
+    else if b == 91u8 { "[" }
+    else if b == 93u8 { "]" }
+    else if b == 123u8 { "{" }
+    else { "}" }
+}
+
+priv fn starts_with_bytes(data: [u8], pos: u64, pat: [u8]) -> bool {
+    if pos + pat.len() > data.len() {
+        return false
+    }
+    let i: u64 = 0
+    while i < pat.len() {
+        if data[pos + i] != pat[i] {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+priv fn match_word_at(data: [u8], pos: u64, word: [u8]) -> bool {
+    if pos + word.len() > data.len() {
+        return false
+    }
+    if pos > 0 && is_ident_byte(data[pos - 1]) {
+        return false
+    }
+    if !starts_with_bytes(data, pos, word) {
+        return false
+    }
+    let after = pos + word.len()
+    if after < data.len() && is_ident_byte(data[after]) {
+        return false
+    }
+    true
+}
+
+priv fn snippet_for(data: [u8], spans: [diffcore.LineSpan], line_1: u64) -> str {
+    if line_1 == 0 || line_1 > spans.len() {
+        return ""
+    }
+    let s = diffcore.line_text(data, spans[line_1 - 1])
+    let trimmed = s.trim()
+    if trimmed.len() <= 140 {
+        trimmed
+    } else {
+        // Safely truncate on a UTF-8 char boundary.
+        let cut = trimmed.floor_char_boundary(140)
+        trimmed[0..cut].clone()
+    }
+}
+
+priv fn is_line_added(hunks: [diffcore.Hunk], line_1: u64) -> bool {
+    if hunks.len() == 0 {
+        return false
+    }
+    for h in hunks {
+        if line_1 < h.new_start || line_1 >= h.new_start + h.new_count + 1 {
+            continue
+        }
+        for ln in h.lines {
+            if ln.kind == .Insert && ln.new_line == line_1 {
+                return true
+            }
+        }
+    }
+    false
+}
+
+priv fn is_numeric_type_at(data: [u8], pos: u64) -> bool {
+    let types: Vec<str> = [
+        "u8", "u16", "u32", "u64",
+        "i8", "i16", "i32", "i64",
+        "f32", "f64", "usize", "isize",
+    ]
+    for t in types {
+        let tb: [u8] = t
+        if match_word_at(data, pos, tb) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn check_merge_conflicts(
+    rel_path: str,
+    data: [u8],
+    spans: [diffcore.LineSpan],
+    mut out: Vec<Finding>,
+) {
+    let conflict_start: u64 = 0
+    let li: u64 = 0
+    let mark_start: [u8] = "<<<<<<<"
+    let mark_mid: [u8] = "======="
+    let mark_end: [u8] = ">>>>>>>"
+    while li < spans.len() {
+        let sp = spans[li]
+        let line_1 = li + 1
+        let line_len = sp.end - sp.start
+        if line_len >= 7 {
+            if starts_with_bytes(data, sp.start, mark_start) {
+                conflict_start = line_1
+                out.push(Finding {
+                    code: "MERGE_CONFLICT",
+                    severity: .Error,
+                    file: rel_path.clone(),
+                    line: line_1,
+                    col: 1,
+                    message: "Unresolved Git merge conflict start marker",
+                    snippet: snippet_for(data, spans, line_1),
+                    suggested_fix: "Resolve conflict between <<<<<<< and >>>>>>> and remove all conflict markers",
+                    cause: RootCause.new(
+                        .CausedByMergeConflict,
+                        rel_path,
+                        line_1,
+                        "",
+                        "Merge conflict begins at $rel_path:$line_1",
+                    ),
+                })
+            } else if conflict_start > 0 && starts_with_bytes(data, sp.start, mark_mid) {
+                out.push(Finding {
+                    code: "MERGE_CONFLICT",
+                    severity: .Error,
+                    file: rel_path.clone(),
+                    line: line_1,
+                    col: 1,
+                    message: "Unresolved Git merge conflict separator",
+                    snippet: snippet_for(data, spans, line_1),
+                    suggested_fix: "Choose one side or combine both sides, then remove <<<<<<<, =======, and >>>>>>>",
+                    cause: RootCause.new(
+                        .CausedByMergeConflict,
+                        rel_path,
+                        conflict_start,
+                        "",
+                        "Separator belongs to conflict starting at $rel_path:$conflict_start",
+                    ),
+                })
+            } else if starts_with_bytes(data, sp.start, mark_end) {
+                let src_line = if conflict_start > 0 { conflict_start } else { line_1 }
+                out.push(Finding {
+                    code: "MERGE_CONFLICT",
+                    severity: .Error,
+                    file: rel_path.clone(),
+                    line: line_1,
+                    col: 1,
+                    message: "Unresolved Git merge conflict end marker",
+                    snippet: snippet_for(data, spans, line_1),
+                    suggested_fix: "Remove conflict marker after resolving the conflicting changes",
+                    cause: RootCause.new(
+                        .CausedByMergeConflict,
+                        rel_path,
+                        src_line,
+                        "",
+                        "Conflict ending here started at $rel_path:$src_line",
+                    ),
+                })
+                conflict_start = 0
+            }
+        }
+        li += 1
+    }
+}
+
+priv fn check_json_syntax(
+    rel_path: str,
+    data: [u8],
+    spans: [diffcore.LineSpan],
+    mut out: Vec<Finding>,
+) {
+    let cur = std.json.Cursor.new(data)
+    let skip_res: Result<(), std.json.Bad> = try {
+        cur.skip_value()?
+    }
+    match skip_res {
+        .Err(bad) => {
+            let loc = bad.location(data)
+            out.push(Finding {
+                code: "JSON_SYNTAX",
+                severity: .Error,
+                file: rel_path.clone(),
+                line: loc.line,
+                col: loc.column,
+                message: "Invalid JSON: ${bad.format()}",
+                snippet: snippet_for(data, spans, loc.line),
+                suggested_fix: "Fix JSON syntax (quotes, commas, braces, or trailing characters) at line ${loc.line}, col ${loc.column}",
+                cause: RootCause.new(
+                    .IntroducedInDiff,
+                    rel_path,
+                    loc.line,
+                    "",
+                    "JSON parser rejected token at $rel_path:${loc.line}:${loc.column}",
+                ),
+            })
+        }
+        .Ok(_) => {
+            // Ensure no trailing non-whitespace garbage after root value.
+            if !cur.at_end() {
+                let off = cur.offset()
+                let line: u64 = 1
+                let col: u64 = 1
+                let i: u64 = 0
+                while i < off && i < data.len() {
+                    if data[i] == 10u8 {
+                        line += 1
+                        col = 1
+                    } else {
+                        col += 1
+                    }
+                    i += 1
+                }
+                out.push(Finding {
+                    code: "JSON_SYNTAX",
+                    severity: .Error,
+                    file: rel_path.clone(),
+                    line: line,
+                    col: col,
+                    message: "Trailing content after top-level JSON value",
+                    snippet: snippet_for(data, spans, line),
+                    suggested_fix: "Remove unexpected trailing tokens or wrap values in a JSON array",
+                    cause: RootCause.new(
+                        .IntroducedInDiff,
+                        rel_path,
+                        line,
+                        "",
+                        "Unexpected trailing bytes after root JSON value at $rel_path:$line:$col",
+                    ),
+                })
+            }
+        }
+    }
+}
+
+priv fn check_debug_leftovers(
+    rel_path: str,
+    lang: Lang,
+    data: [u8],
+    spans: [diffcore.LineSpan],
+    hunks: [diffcore.Hunk],
+    mut out: Vec<Finding>,
+) {
+    if hunks.len() == 0 {
+        return
+    }
+    let dbg_rust: [u8] = "dbg!("
+    let js_log: [u8] = "console.log("
+    let py_pdb: [u8] = "pdb.set_trace"
+    let py_bp: [u8] = "breakpoint()"
+
+    for h in hunks {
+        for ln in h.lines {
+            if ln.kind != .Insert || ln.new_line == 0 || ln.new_line > spans.len() {
+                continue
+            }
+            let sp = spans[ln.new_line - 1]
+            let line_bytes = data[sp.start..sp.end]
+            let found_msg = ""
+            let i: u64 = 0
+            while i < line_bytes.len() {
+                // Skip line comments inside the line.
+                if (lang == .Python || lang == .Toml) && line_bytes[i] == 35u8 {
+                    break
+                }
+                if lang != .Python && lang != .Toml && i + 1 < line_bytes.len() &&
+                   line_bytes[i] == 47u8 && line_bytes[i + 1] == 47u8 {
+                    break
+                }
+                if line_bytes[i] == 34u8 {
+                    i += 1
+                    while i < line_bytes.len() && line_bytes[i] != 34u8 {
+                        if line_bytes[i] == 92u8 && i + 1 < line_bytes.len() {
+                            i += 2
+                        } else {
+                            i += 1
+                        }
+                    }
+                    if i < line_bytes.len() { i += 1 }
+                    continue
+                }
+                if lang == .Rust && starts_with_bytes(line_bytes, i, dbg_rust) {
+                    found_msg = "Leftover debug macro `dbg!(` in added line"
+                    break
+                }
+                if lang == .JsTs && starts_with_bytes(line_bytes, i, js_log) {
+                    found_msg = "Leftover `console.log(` in added line"
+                    break
+                }
+                if lang == .Python && (starts_with_bytes(line_bytes, i, py_pdb) || starts_with_bytes(line_bytes, i, py_bp)) {
+                    found_msg = "Leftover Python debugger breakpoint in added line"
+                    break
+                }
+                i += 1
+            }
+            if !found_msg.is_empty() {
+                out.push(Finding {
+                    code: "DEBUG_LEFTOVER",
+                    severity: .Warning,
+                    file: rel_path.clone(),
+                    line: ln.new_line,
+                    col: 1,
+                    message: found_msg,
+                    snippet: snippet_for(data, spans, ln.new_line),
+                    suggested_fix: "Remove temporary debug logging/breakpoint before finishing",
+                    cause: RootCause.new(
+                        .IntroducedInDiff,
+                        rel_path,
+                        ln.new_line,
+                        "",
+                        "Debug statement was added in this diff at $rel_path:${ln.new_line}",
+                    ),
+                })
+            }
+        }
+    }
+}
+
+/// Checks a `@derive(...)` attribute starting at `pos` (pointing to `@`) for `Clone`.
+priv fn check_blood_derive_clone(
+    rel_path: str,
+    data: [u8],
+    spans: [diffcore.LineSpan],
+    pos: u64,
+    line: u64,
+    col: u64,
+    mut out: Vec<Finding>,
+) {
+    let pat: [u8] = "@derive("
+    if !starts_with_bytes(data, pos, pat) {
+        return
+    }
+    let j = pos + pat.len()
+    let clone_pat: [u8] = "Clone"
+    while j < data.len() && data[j] != 41u8 && data[j] != 10u8 {
+        if match_word_at(data, j, clone_pat) {
+            out.push(Finding {
+                code: "BLOOD_DERIVE_CLONE",
+                severity: .Error,
+                file: rel_path.clone(),
+                line: line,
+                col: col,
+                message: "Blood v0.0.26 does not support `Clone` in `@derive(...)`",
+                snippet: snippet_for(data, spans, line),
+                suggested_fix: "Remove `Clone` from `@derive(...)` (types are cloned via `.clone()` or `@derive(Copy)` when eligible)",
+                cause: RootCause.new(
+                    .IntroducedInDiff,
+                    rel_path,
+                    line,
+                    "Clone",
+                    "Invalid `@derive(Clone)` attribute at $rel_path:$line:$col",
+                ),
+            })
+            return
+        }
+        j += 1
+    }
+}
+
+/// Scans a single file buffer for structural errors, merge conflicts, JSON validity,
+/// debug leftovers (only on lines added in `hunks`), and Blood v0.0.26 traps.
+pub fn scan_file(rel_path: str, data: [u8], hunks: [diffcore.Hunk]) -> Vec<Finding> {
+    let out: Vec<Finding> = []
+    if data.len() == 0 || diffcore.is_binary(data) {
+        return out
+    }
+    let lang = detect_lang(rel_path)
+    let spans = diffcore.split_lines(data)
+
+    // 1. Merge conflict markers (all text files).
+    check_merge_conflicts(rel_path, data, spans.view_of(), mut out)
+
+    // 2. Strict JSON validation.
+    if lang == .Json {
+        check_json_syntax(rel_path, data, spans.view_of(), mut out)
+        return out
+    }
+
+    // 3. Debug leftovers on added lines.
+    check_debug_leftovers(rel_path, lang, data, spans.view_of(), hunks, mut out)
+
+    // Skip delimiter/quote scanning for unrecognized prose/markdown files.
+    let scan_delims = lang != .Other
+    let is_hash_comment = lang == .Python || lang == .Toml
+    let has_c_line_comment = lang == .Blood || lang == .Rust || lang == .JsTs || lang == .Go || lang == .CStyle
+    let has_block_comment = lang == .Rust || lang == .JsTs || lang == .Go || lang == .CStyle
+    let is_blood = lang == .Blood
+    let is_python = lang == .Python
+
+    let let_bytes: [u8] = "let"
+    let mut_bytes: [u8] = "mut"
+    let as_bytes: [u8] = "as"
+    let some_bytes: [u8] = "Some"
+    let ok_bytes: [u8] = "Ok"
+    let err_bytes: [u8] = "Err"
+    let append_cloned_bytes: [u8] = ".append_cloned("
+
+    let stack: Vec<OpenDelim> = []
+    let line: u64 = 1
+    let col: u64 = 1
+    let i: u64 = 0
+    let n = data.len()
+
+    while i < n {
+        let b = data[i]
+
+        if b == 10u8 {
+            line += 1
+            col = 1
+            i += 1
+            continue
+        }
+
+        // Line comments: # (Python/TOML)
+        if is_hash_comment && b == 35u8 {
+            while i < n && data[i] != 10u8 {
+                i += 1
+            }
+            continue
+        }
+
+        // Line comments: //
+        if has_c_line_comment && b == 47u8 && i + 1 < n && data[i + 1] == 47u8 {
+            while i < n && data[i] != 10u8 {
+                i += 1
+            }
+            continue
+        }
+
+        // Block comments: /* ... */ (valid in Rust/JS/Go/C, ERROR in Blood!)
+        if b == 47u8 && i + 1 < n && data[i + 1] == 42u8 {
+            if is_blood {
+                out.push(Finding {
+                    code: "BLOOD_BLOCK_COMMENT",
+                    severity: .Error,
+                    file: rel_path.clone(),
+                    line: line,
+                    col: col,
+                    message: "Blood v0.0.26 does not support `/* ... */` block comments",
+                    snippet: snippet_for(data, spans.view_of(), line),
+                    suggested_fix: "Replace `/* ... */` with `//` line comments",
+                    cause: RootCause.new(
+                        .IntroducedInDiff,
+                        rel_path,
+                        line,
+                        "",
+                        "Block comment syntax `/*` found in Blood file at $rel_path:$line:$col",
+                    ),
+                })
+                i += 2
+                col += 2
+                continue
+            } else if has_block_comment {
+                let start_line = line
+                let start_col = col
+                i += 2
+                col += 2
+                let closed = false
+                while i + 1 < n {
+                    if data[i] == 42u8 && data[i + 1] == 47u8 {
+                        i += 2
+                        col += 2
+                        closed = true
+                        break
+                    }
+                    if data[i] == 10u8 {
+                        line += 1
+                        col = 1
+                    } else {
+                        col += 1
+                    }
+                    i += 1
+                }
+                if !closed {
+                    out.push(Finding {
+                        code: "UNCLOSED_COMMENT",
+                        severity: .Error,
+                        file: rel_path.clone(),
+                        line: start_line,
+                        col: start_col,
+                        message: "Unclosed block comment starting at line $start_line",
+                        snippet: snippet_for(data, spans.view_of(), start_line),
+                        suggested_fix: "Add closing `*/` for the block comment opened at line $start_line",
+                        cause: RootCause.new(
+                            .CausedByUnclosedDelimiter,
+                            rel_path,
+                            start_line,
+                            "/*",
+                            "Block comment opened at $rel_path:$start_line:$start_col reaches EOF without `*/`",
+                        ),
+                    })
+                    break
+                }
+                continue
+            }
+        }
+
+        // Blood raw strings: r#"..."# (with 0+ hashes)
+        if is_blood && b == 114u8 && i + 1 < n && (data[i + 1] == 35u8 || data[i + 1] == 34u8) {
+            let prev_ok = i == 0 || !is_ident_byte(data[i - 1])
+            if prev_ok {
+                let j = i + 1
+                let hashes: u64 = 0
+                while j < n && data[j] == 35u8 {
+                    hashes += 1
+                    j += 1
+                }
+                if j < n && data[j] == 34u8 {
+                    let str_line = line
+                    let str_col = col
+                    col += (j - i) + 1
+                    i = j + 1
+                    let closed = false
+                    while i < n {
+                        let cb = data[i]
+                        if cb == 34u8 {
+                            let matched: u64 = 0
+                            while matched < hashes && i + 1 + matched < n && data[i + 1 + matched] == 35u8 {
+                                matched += 1
+                            }
+                            if matched == hashes {
+                                i += 1 + hashes
+                                col += 1 + hashes
+                                closed = true
+                                break
+                            }
+                        }
+                        if cb == 10u8 {
+                            line += 1
+                            col = 1
+                        } else {
+                            col += 1
+                        }
+                        i += 1
+                    }
+                    if !closed {
+                        out.push(Finding {
+                            code: "UNCLOSED_STRING",
+                            severity: .Error,
+                            file: rel_path.clone(),
+                            line: str_line,
+                            col: str_col,
+                            message: "Unclosed raw string literal starting at line $str_line",
+                            snippet: snippet_for(data, spans.view_of(), str_line),
+                            suggested_fix: "Close the raw string literal with matching quote and `#` count",
+                            cause: RootCause.new(
+                                .CausedByUnclosedDelimiter,
+                                rel_path,
+                                str_line,
+                                "r#",
+                                "Raw string opened at $rel_path:$str_line:$str_col reaches EOF unclosed",
+                            ),
+                        })
+                        break
+                    }
+                    continue
+                }
+            }
+        }
+
+        // Python triple-quoted strings (""" or ''')
+        if is_python && (b == 34u8 || b == 39u8) && i + 2 < n && data[i + 1] == b && data[i + 2] == b {
+            let q = b
+            let str_line = line
+            let str_col = col
+            i += 3
+            col += 3
+            let closed = false
+            while i < n {
+                let cb = data[i]
+                if cb == 92u8 && i + 1 < n {
+                    if data[i + 1] == 10u8 {
+                        line += 1
+                        col = 1
+                    } else {
+                        col += 2
+                    }
+                    i += 2
+                    continue
+                }
+                if cb == q && i + 2 < n && data[i + 1] == q && data[i + 2] == q {
+                    i += 3
+                    col += 3
+                    closed = true
+                    break
+                }
+                if cb == 10u8 {
+                    line += 1
+                    col = 1
+                } else {
+                    col += 1
+                }
+                i += 1
+            }
+            if !closed {
+                out.push(Finding {
+                    code: "UNCLOSED_STRING",
+                    severity: .Error,
+                    file: rel_path.clone(),
+                    line: str_line,
+                    col: str_col,
+                    message: "Unclosed triple-quoted string starting at line $str_line",
+                    snippet: snippet_for(data, spans.view_of(), str_line),
+                    suggested_fix: "Add closing triple quotes for string opened at line $str_line",
+                    cause: RootCause.new(
+                        .CausedByUnclosedDelimiter,
+                        rel_path,
+                        str_line,
+                        "",
+                        "Triple-quoted string opened at $rel_path:$str_line:$str_col reaches EOF",
+                    ),
+                })
+                break
+            }
+            continue
+        }
+
+        // Double-quoted strings (all structured languages).
+        if scan_delims && b == 34u8 {
+            let str_line = line
+            let str_col = col
+            i += 1
+            col += 1
+            let closed = false
+            while i < n {
+                let cb = data[i]
+                if cb == 92u8 && i + 1 < n {
+                    if data[i + 1] == 10u8 {
+                        line += 1
+                        col = 1
+                    } else {
+                        col += 2
+                    }
+                    i += 2
+                    continue
+                }
+                if cb == 34u8 {
+                    i += 1
+                    col += 1
+                    closed = true
+                    break
+                }
+                if cb == 10u8 {
+                    // Blood/Rust/JS/Go/C allow multi-line only in specific cases; check Python/TOML.
+                    if is_python || lang == .Toml {
+                        break
+                    }
+                    line += 1
+                    col = 1
+                } else {
+                    col += 1
+                }
+                i += 1
+            }
+            if !closed {
+                out.push(Finding {
+                    code: "UNCLOSED_STRING",
+                    severity: .Error,
+                    file: rel_path.clone(),
+                    line: str_line,
+                    col: str_col,
+                    message: "Unclosed string literal starting at line $str_line",
+                    snippet: snippet_for(data, spans.view_of(), str_line),
+                    suggested_fix: "Add closing `\"` quote for string opened at line $str_line",
+                    cause: RootCause.new(
+                        .CausedByUnclosedDelimiter,
+                        rel_path,
+                        str_line,
+                        "\"",
+                        "String opened at $rel_path:$str_line:$str_col was not closed",
+                    ),
+                })
+            }
+            continue
+        }
+
+        // Single-quoted char/string literals (skip Rust lifetimes like 'a or 'static).
+        if scan_delims && b == 39u8 && !is_blood {
+            if lang == .Rust {
+                // Skip simple char literal 'x' or '\x'; leave lifetime 'ident alone.
+                if i + 2 < n && data[i + 1] != 92u8 && data[i + 2] == 39u8 {
+                    i += 3
+                    col += 3
+                    continue
+                }
+                if i + 3 < n && data[i + 1] == 92u8 && data[i + 3] == 39u8 {
+                    i += 4
+                    col += 4
+                    continue
+                }
+            } else {
+                i += 1
+                col += 1
+                while i < n && data[i] != 39u8 && data[i] != 10u8 {
+                    if data[i] == 92u8 && i + 1 < n {
+                        i += 2
+                        col += 2
+                    } else {
+                        i += 1
+                        col += 1
+                    }
+                }
+                if i < n && data[i] == 39u8 {
+                    i += 1
+                    col += 1
+                }
+                continue
+            }
+        }
+
+        // Blood char literal 'x' or '\x' (avoid breaking on apostrophes).
+        if is_blood && b == 39u8 {
+            if i + 2 < n && data[i + 1] != 92u8 && data[i + 2] == 39u8 {
+                i += 3
+                col += 3
+                continue
+            }
+            if i + 3 < n && data[i + 1] == 92u8 && data[i + 3] == 39u8 {
+                i += 4
+                col += 4
+                continue
+            }
+        }
+
+        // JS/TS template strings (`...`).
+        if lang == .JsTs && b == 96u8 {
+            let str_line = line
+            let str_col = col
+            i += 1
+            col += 1
+            let closed = false
+            while i < n {
+                let cb = data[i]
+                if cb == 92u8 && i + 1 < n {
+                    i += 2
+                    col += 2
+                    continue
+                }
+                if cb == 96u8 {
+                    i += 1
+                    col += 1
+                    closed = true
+                    break
+                }
+                if cb == 10u8 {
+                    line += 1
+                    col = 1
+                } else {
+                    col += 1
+                }
+                i += 1
+            }
+            if !closed {
+                out.push(Finding {
+                    code: "UNCLOSED_STRING",
+                    severity: .Error,
+                    file: rel_path.clone(),
+                    line: str_line,
+                    col: str_col,
+                    message: "Unclosed template literal starting at line $str_line",
+                    snippet: snippet_for(data, spans.view_of(), str_line),
+                    suggested_fix: "Add closing backtick for template literal opened at line $str_line",
+                    cause: RootCause.new(
+                        .CausedByUnclosedDelimiter,
+                        rel_path,
+                        str_line,
+                        "`",
+                        "Template literal opened at $rel_path:$str_line:$str_col reaches EOF",
+                    ),
+                })
+                break
+            }
+            continue
+        }
+
+        // Blood v0.0.26 specialized checks.
+        if is_blood {
+            // @derive(... Clone ...)
+            if b == 64u8 {
+                check_blood_derive_clone(rel_path, data, spans.view_of(), i, line, col, mut out)
+            }
+            // :: path separator
+            if b == 58u8 && i + 1 < n && data[i + 1] == 58u8 {
+                out.push(Finding {
+                    code: "BLOOD_RUST_PATH_SEP",
+                    severity: .Error,
+                    file: rel_path.clone(),
+                    line: line,
+                    col: col,
+                    message: "Blood uses `.` instead of `::` for module/type path separators",
+                    snippet: snippet_for(data, spans.view_of(), line),
+                    suggested_fix: "Replace `::` with `.`",
+                    cause: RootCause.new(
+                        .IntroducedInDiff,
+                        rel_path,
+                        line,
+                        "::",
+                        "Rust-style `::` path separator at $rel_path:$line:$col",
+                    ),
+                })
+                i += 2
+                col += 2
+                continue
+            }
+            // let mut
+            if b == 108u8 && match_word_at(data, i, let_bytes) {
+                let k = i + 3
+                let had_ws = false
+                while k < n && is_ws(data[k]) {
+                    had_ws = true
+                    k += 1
+                }
+                if had_ws && match_word_at(data, k, mut_bytes) {
+                    let after_mut = k + 3
+                    if after_mut < n && is_ws(data[after_mut]) {
+                        out.push(Finding {
+                            code: "BLOOD_LET_MUT",
+                            severity: .Error,
+                            file: rel_path.clone(),
+                            line: line,
+                            col: col,
+                            message: "Invalid `let mut` binding in Blood v0.0.26",
+                            snippet: snippet_for(data, spans.view_of(), line),
+                            suggested_fix: "Remove `mut` from `let` binding (Blood locals are mutable by default)",
+                            cause: RootCause.new(
+                                .IntroducedInDiff,
+                                rel_path,
+                                line,
+                                "let mut",
+                                "`let mut` syntax is rejected by Blood compiler at $rel_path:$line:$col",
+                            ),
+                        })
+                    }
+                }
+            }
+            // `as <numeric>` cast
+            if b == 97u8 && match_word_at(data, i, as_bytes) {
+                let k = i + 2
+                let had_ws = false
+                while k < n && is_ws(data[k]) {
+                    had_ws = true
+                    k += 1
+                }
+                if had_ws && is_numeric_type_at(data, k) {
+                    out.push(Finding {
+                        code: "BLOOD_AS_CAST",
+                        severity: .Error,
+                        file: rel_path.clone(),
+                        line: line,
+                        col: col,
+                        message: "Blood v0.0.26 has no `as` numeric cast operator",
+                        snippet: snippet_for(data, spans.view_of(), line),
+                        suggested_fix: "Replace `x as T` with `x.to_T()` (e.g. `.to_u64()`, `.to_u8()`, `.to_i64()`)",
+                        cause: RootCause.new(
+                            .IntroducedInDiff,
+                            rel_path,
+                            line,
+                            "as",
+                            "Unsupported `as` cast at $rel_path:$line:$col",
+                        ),
+                    })
+                }
+            }
+            // Bare Some( / Ok( / Err( without leading dot
+            if (b == 83u8 && match_word_at(data, i, some_bytes)) ||
+               (b == 79u8 && match_word_at(data, i, ok_bytes)) ||
+               (b == 69u8 && match_word_at(data, i, err_bytes)) {
+                let vlen: u64 = if b == 83u8 { 4 } else if b == 79u8 { 2 } else { 3 }
+                let prev_dot = i > 0 && data[i - 1] == 46u8
+                let next_paren = i + vlen < n && data[i + vlen] == 40u8
+                if !prev_dot && next_paren {
+                    let vname = if b == 83u8 { "Some" } else if b == 79u8 { "Ok" } else { "Err" }
+                    out.push(Finding {
+                        code: "BLOOD_BARE_VARIANT",
+                        severity: .Warning,
+                        file: rel_path.clone(),
+                        line: line,
+                        col: col,
+                        message: "Bare variant `$vname(...)` without leading dot",
+                        snippet: snippet_for(data, spans.view_of(), line),
+                        suggested_fix: "Use leading-dot variant syntax: `.$vname(...)`",
+                        cause: RootCause.new(
+                            .IntroducedInDiff,
+                            rel_path,
+                            line,
+                            vname,
+                            "Missing leading `.` on enum variant `$vname` at $rel_path:$line:$col",
+                        ),
+                    })
+                }
+            }
+            // Silent clone .append_cloned( on newly added lines only
+            if b == 46u8 && starts_with_bytes(data, i, append_cloned_bytes) && is_line_added(hunks, line) {
+                out.push(Finding {
+                    code: "BLOOD_SILENT_CLONE",
+                    severity: .Warning,
+                    file: rel_path.clone(),
+                    line: line,
+                    col: col,
+                    message: "Added call to `.append_cloned(` allocates/clones elements",
+                    snippet: snippet_for(data, spans.view_of(), line),
+                    suggested_fix: "Prefer `Vec.append_move(mut v, move more)` or `Vec.append_copy`",
+                    cause: RootCause.new(
+                        .IntroducedInDiff,
+                        rel_path,
+                        line,
+                        "append_cloned",
+                        "Silent-clone helper introduced in diff at $rel_path:$line:$col",
+                    ),
+                })
+            }
+        }
+
+        // Balanced delimiter tracking: ( ) [ ] { }
+        if scan_delims {
+            if b == 40u8 || b == 91u8 || b == 123u8 {
+                stack.push(OpenDelim { ch: b, line: line, col: col })
+            } else if b == 41u8 || b == 93u8 || b == 125u8 {
+                if stack.len() == 0 {
+                    let close_s = delim_name(b)
+                    out.push(Finding {
+                        code: "UNMATCHED_DELIMITER",
+                        severity: .Error,
+                        file: rel_path.clone(),
+                        line: line,
+                        col: col,
+                        message: "Unexpected closing delimiter `$close_s` with no matching opener",
+                        snippet: snippet_for(data, spans.view_of(), line),
+                        suggested_fix: "Remove extra `$close_s` or add the missing opening delimiter above",
+                        cause: RootCause.new(
+                            .CausedByUnclosedDelimiter,
+                            rel_path,
+                            line,
+                            close_s,
+                            "Closing `$close_s` at $rel_path:$line:$col has empty delimiter stack",
+                        ),
+                    })
+                } else {
+                    let top = stack[stack.len() - 1]
+                    let want = matching_close(top.ch)
+                    if b == want {
+                        stack.truncate(stack.len() - 1)
+                    } else {
+                        let open_s = delim_name(top.ch)
+                        let want_s = delim_name(want)
+                        let got_s = delim_name(b)
+                        out.push(Finding {
+                            code: "MISMATCHED_DELIMITER",
+                            severity: .Error,
+                            file: rel_path.clone(),
+                            line: line,
+                            col: col,
+                            message: "Mismatched delimiter: expected `$want_s` to close `$open_s` from line ${top.line}, found `$got_s`",
+                            snippet: snippet_for(data, spans.view_of(), line),
+                            suggested_fix: "Close `$open_s` opened at line ${top.line} with `$want_s` before `$got_s`",
+                            cause: RootCause.new(
+                                .CausedByUnclosedDelimiter,
+                                rel_path,
+                                top.line,
+                                open_s,
+                                "Unclosed `$open_s` opened at $rel_path:${top.line}:${top.col} caused mismatch at line $line",
+                            ),
+                        })
+                        stack.truncate(stack.len() - 1)
+                    }
+                }
+            }
+        }
+
+        i += 1
+        col += 1
+    }
+
+    // Report any unclosed delimiters left on stack at EOF.
+    let s = stack.len()
+    while s > 0 {
+        s -= 1
+        let open = stack[s]
+        let open_s = delim_name(open.ch)
+        let want_s = delim_name(matching_close(open.ch))
+        out.push(Finding {
+            code: "UNCLOSED_DELIMITER",
+            severity: .Error,
+            file: rel_path.clone(),
+            line: open.line,
+            col: open.col,
+            message: "Unclosed `$open_s` opened at line ${open.line}, col ${open.col} (missing `$want_s`)",
+            snippet: snippet_for(data, spans.view_of(), open.line),
+            suggested_fix: "Add closing `$want_s` matching `$open_s` from line ${open.line}",
+            cause: RootCause.new(
+                .CausedByUnclosedDelimiter,
+                rel_path,
+                open.line,
+                open_s,
+                "Delimiter `$open_s` opened at $rel_path:${open.line}:${open.col} was never closed before EOF",
+            ),
+        })
+    }
+
+    out
+}

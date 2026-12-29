@@ -1,0 +1,130 @@
+/// Shared types for static findings, language detection, removed symbols, and root-cause attribution.
+namespace analyzer
+
+@derive(Copy, std.Eq, std.Show)
+pub enum Severity {
+    Error
+    Warning
+}
+
+@derive(Copy, std.Eq, std.Show)
+pub enum Lang {
+    Blood
+    Rust
+    Python
+    JsTs
+    Go
+    CStyle
+    Json
+    Toml
+    Other
+}
+
+@derive(Copy, std.Eq, std.Show)
+pub enum CauseKind {
+    IntroducedInDiff
+    CausedByRemovedSymbol
+    CausedByUnclosedDelimiter
+    CausedByMergeConflict
+    CompilerDiagnostic
+    PreExisting
+    CrossWorktreeConflict
+}
+
+@derive(std.Eq)
+pub struct RootCause {
+    pub kind: CauseKind
+    pub source_file: str
+    pub source_line: u64
+    pub source_symbol: str
+    pub explanation: str
+    pub git_commit: str
+    pub git_author: str
+    pub git_summary: str
+}
+
+@derive(std.Eq)
+pub struct Finding {
+    pub code: str
+    pub severity: Severity
+    pub file: str
+    pub line: u64
+    pub col: u64
+    pub message: str
+    pub snippet: str
+    pub suggested_fix: str
+    pub cause: RootCause
+}
+
+@derive(std.Eq)
+pub struct RemovedSymbol {
+    pub name: str
+    pub kind: str
+    pub file: str
+    pub old_line: u64
+    pub signature_only: bool
+    pub old_line_text: str
+    pub renamed_to: str = ""
+}
+
+/// Detects the source language from a file path extension.
+pub fn detect_lang(path: str) -> Lang {
+    let lower = path.lower()
+    if lower.ends_with(".blood") {
+        .Blood
+    } else if lower.ends_with(".rs") {
+        .Rust
+    } else if lower.ends_with(".py") || lower.ends_with(".pyi") {
+        .Python
+    } else if lower.ends_with(".js") || lower.ends_with(".ts") ||
+              lower.ends_with(".jsx") || lower.ends_with(".tsx") ||
+              lower.ends_with(".mjs") || lower.ends_with(".cjs") {
+        .JsTs
+    } else if lower.ends_with(".go") {
+        .Go
+    } else if lower.ends_with(".c") || lower.ends_with(".h") ||
+              lower.ends_with(".cpp") || lower.ends_with(".cc") ||
+              lower.ends_with(".hpp") || lower.ends_with(".cxx") ||
+              lower.ends_with(".java") || lower.ends_with(".cs") {
+        .CStyle
+    } else if lower.ends_with(".json") {
+        .Json
+    } else if lower.ends_with(".toml") {
+        .Toml
+    } else {
+        .Other
+    }
+}
+
+/// Builds a `RootCause` for a given `CauseKind`.
+pub fn RootCause.new(
+    kind: CauseKind,
+    source_file: str,
+    source_line: u64,
+    source_symbol: str,
+    explanation: str,
+) -> RootCause {
+    RootCause {
+        kind: kind,
+        source_file: source_file.clone(),
+        source_line: source_line,
+        source_symbol: source_symbol.clone(),
+        explanation: explanation.clone(),
+        git_commit: "",
+        git_author: "",
+        git_summary: "",
+    }
+}
+
+/// Human-readable label for a `CauseKind`.
+pub fn cause_label(kind: CauseKind) -> str {
+    match kind {
+        .IntroducedInDiff => "introduced_in_diff"
+        .CausedByRemovedSymbol => "caused_by_removed_symbol"
+        .CausedByUnclosedDelimiter => "caused_by_unclosed_delimiter"
+        .CausedByMergeConflict => "caused_by_merge_conflict"
+        .CompilerDiagnostic => "compiler_diagnostic"
+        .PreExisting => "pre_existing"
+        .CrossWorktreeConflict => "cross_worktree_conflict"
+    }
+}

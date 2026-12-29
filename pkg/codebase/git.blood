@@ -1,0 +1,482 @@
+/// Git repository diffs, status, blame, worktree enumeration, and overlap conflict detection.
+namespace codebase
+
+priv const GIT_TIMEOUT_NS: u64 = 30_000_000_000u64
+
+pub struct WorktreeInfo {
+    pub path: str
+    pub head: str
+    pub branch: str
+    pub is_bare: bool
+    pub is_detached: bool
+    pub is_locked: bool
+    pub is_prunable: bool
+}
+
+pub struct BlameInfo {
+    pub commit: str
+    pub author: str
+    pub summary: str
+}
+
+pub struct WorktreeDelta {
+    pub info: WorktreeInfo
+    pub diff: DiffBundle
+}
+
+pub struct WorktreeConflict {
+    pub rel_path: str
+    pub worktrees: Vec<str>
+    pub overlap_lines: Vec<u64>
+    pub severity: str
+    pub reason: str
+}
+
+priv fn exit_code_of(status: std.sys.Exit) -> u8 {
+    match status {
+        .Code { code } => code
+        .Signal { number } => 128u8 + (if number > 127u8 { 127u8 } else { number })
+        .Unknown => 255u8
+    }
+}
+
+/// Runs `git` with `args` inside `cwd` and returns the captured `Output`.
+pub fn run_git(cwd: str, args: Vec<str>) -> std.sys.Output needs { std.sys.Process } fails { Error } {
+    let cmd = std.sys.command("git")
+    if !cwd.is_empty() {
+        std.sys.in_dir(mut cmd, cwd)
+    }
+    for a in args {
+        std.sys.arg(mut cmd, a)
+    }
+    std.sys.timeout(mut cmd, GIT_TIMEOUT_NS)
+    std.sys.Process.run_status(cmd) catch {
+        e => fail Error { message: "git failed to execute ($e)" }
+    }
+}
+
+priv fn run_git_ok(cwd: str, args: Vec<str>) -> str needs { std.sys.Process } fails { Error } {
+    let out = run_git(cwd, args)?
+    let code = exit_code_of(out.status)
+    if code != 0u8 {
+        let err = out.stderr.trim()
+        let msg = if err.is_empty() { "git exited with status $code" } else { "git: $err" }
+        fail Error { message: msg }
+    }
+    out.stdout
+}
+
+/// Returns the canonical Git repository top-level directory containing `path`.
+pub fn repo_root(path: str) -> str needs { std.sys.Process } fails { Error } {
+    let out = run_git_ok(path, ["rev-parse", "--show-toplevel"])?
+    out.trim()
+}
+
+/// Returns the current branch name, or short HEAD SHA when detached / unborn.
+pub fn current_branch(path: str) -> str needs { std.sys.Process } fails { Error } {
+    let out = run_git(path, ["rev-parse", "--abbrev-ref", "HEAD"])?
+    if exit_code_of(out.status) == 0u8 {
+        let br = out.stdout.trim()
+        if !br.is_empty() {
+            return br
+        }
+    }
+    "HEAD"
+}
+
+priv fn has_valid_ref(repo: str, r: str) -> bool needs { std.sys.Process } {
+    let out = try run_git(repo, ["rev-parse", "--verify", "--quiet", r.clone()])
+    match out {
+        .Ok(o) => exit_code_of(o.status) == 0u8
+        .Err(_) => false
+    }
+}
+
+priv fn git_show_bytes(repo: str, spec: str) -> std.bytes.Bytes needs { std.sys.Process } {
+    let out = try run_git(repo, ["show", spec.clone()])
+    let b = std.bytes.Bytes.new()
+    match out {
+        .Ok(o) => {
+            if exit_code_of(o.status) == 0u8 {
+                b.push_str(o.stdout)
+            }
+        }
+        .Err(_) => {}
+    }
+    b
+}
+
+/// Parses `git worktree list --porcelain` into structured `WorktreeInfo` records.
+pub fn list_worktrees(path: str) -> Vec<WorktreeInfo> needs { std.sys.Process } fails { Error } {
+    let stdout = run_git_ok(path, ["worktree", "list", "--porcelain"])?
+    let list: Vec<WorktreeInfo> = []
+    let has_cur = false
+    let wt_path = ""
+    let wt_head = ""
+    let wt_branch = ""
+    let wt_bare = false
+    let wt_detached = false
+    let wt_locked = false
+    let wt_prunable = false
+
+    for raw in stdout.lines() {
+        let line = raw.trim()
+        if line.is_empty() {
+            if has_cur {
+                list.push(WorktreeInfo {
+                    path: wt_path.clone(),
+                    head: wt_head.clone(),
+                    branch: wt_branch.clone(),
+                    is_bare: wt_bare,
+                    is_detached: wt_detached,
+                    is_locked: wt_locked,
+                    is_prunable: wt_prunable,
+                })
+                has_cur = false
+            }
+            continue
+        }
+        if line.starts_with("worktree ") {
+            if has_cur {
+                list.push(WorktreeInfo {
+                    path: wt_path.clone(),
+                    head: wt_head.clone(),
+                    branch: wt_branch.clone(),
+                    is_bare: wt_bare,
+                    is_detached: wt_detached,
+                    is_locked: wt_locked,
+                    is_prunable: wt_prunable,
+                })
+            }
+            wt_path = line[9..line.len()].trim()
+            wt_head = ""
+            wt_branch = ""
+            wt_bare = false
+            wt_detached = false
+            wt_locked = false
+            wt_prunable = false
+            has_cur = true
+        } else if has_cur {
+            if line.starts_with("HEAD ") {
+                let h = line[5..line.len()].trim()
+                wt_head = if h.len() > 12 { h[0..12].clone() } else { h }
+            } else if line.starts_with("branch ") {
+                let br = line[7..line.len()].trim()
+                wt_branch = if br.starts_with("refs/heads/") {
+                    br[11..br.len()].clone()
+                } else {
+                    br
+                }
+            } else if line == "bare" {
+                wt_bare = true
+            } else if line == "detached" {
+                wt_detached = true
+            } else if line.starts_with("locked") {
+                wt_locked = true
+            } else if line.starts_with("prunable") {
+                wt_prunable = true
+            }
+        }
+    }
+    if has_cur {
+        list.push(WorktreeInfo {
+            path: wt_path,
+            head: wt_head,
+            branch: wt_branch,
+            is_bare: wt_bare,
+            is_detached: wt_detached,
+            is_locked: wt_locked,
+            is_prunable: wt_prunable,
+        })
+    }
+    list
+}
+
+priv fn parse_status_kind(code: str) -> diffcore.FileStatus {
+    if code.starts_with("A") { .Added }
+    else if code.starts_with("D") { .Deleted }
+    else if code.starts_with("R") { .Renamed }
+    else { .Modified }
+}
+
+pub struct GitDiffOptions {
+    pub base_ref: Option<str> = .None
+    pub head_ref: Option<str> = .None
+    pub staged: bool = false
+    pub context: u64 = 3u64
+    pub walk: WalkOptions = WalkOptions {}
+}
+
+/// Computes a `DiffBundle` for a Git repository without eagerly loading untouched files.
+/// Callers needing cross-file reference checks should invoke `load_remaining_text_files` lazily.
+pub fn git_diff_bundle(
+    repo: str,
+    options: GitDiffOptions,
+) -> DiffBundle needs { std.sys.Fs, std.sys.Process } fails { Error } {
+    let diffs: Vec<diffcore.FileDiff> = []
+    let new_contents: Map<str, std.bytes.Bytes> = Map.new()
+    let all_contents: Map<str, std.bytes.Bytes> = Map.new()
+    let empty = std.bytes.Bytes.new()
+    let seen_paths: Set<str> = Set.new()
+    let scanned: u64 = 0
+
+    let head_exists = has_valid_ref(repo, "HEAD")
+
+    // Case 1: ref..ref diff
+    if options.base_ref is .Some(bref) && options.head_ref is .Some(href) {
+        let range = "$bref..$href"
+        let out = run_git_ok(repo, ["diff", "--name-status", "--no-color", range])?
+        for raw in out.lines() {
+            let line = raw.trim()
+            if line.is_empty() { continue }
+            let cols = line.split("\t")
+            if cols.len() < 2 { continue }
+            let st = parse_status_kind(cols[0])
+            let old_p = cols[1].clone()
+            let new_p = if cols.len() >= 3 && st == .Renamed { cols[2].clone() } else { old_p.clone() }
+            if is_ignored_rel(new_p, options.walk) { continue }
+            scanned += 1
+            let old_b = if st == .Added { std.bytes.Bytes.new() } else { git_show_bytes(repo, "$bref:$old_p") }
+            let new_b = if st == .Deleted { std.bytes.Bytes.new() } else { git_show_bytes(repo, "$href:$new_p") }
+            let fd = diffcore.diff_files(old_p, new_p, old_b.view_of(), new_b.view_of(), st, options.context)
+            diffs.push(move fd)
+            if st != .Deleted {
+                new_contents.insert(new_p.clone(), move new_b)
+            }
+        }
+        return DiffBundle {
+            diffs: move diffs,
+            new_contents: move new_contents,
+            all_contents: move all_contents,
+            scanned_files: scanned,
+            unchanged_files: 0,
+        }
+    }
+
+    // Case 2: staged index diff vs HEAD
+    if options.staged {
+        let out = run_git_ok(repo, ["diff", "--cached", "--name-status", "--no-color"])?
+        for raw in out.lines() {
+            let line = raw.trim()
+            if line.is_empty() { continue }
+            let cols = line.split("\t")
+            if cols.len() < 2 { continue }
+            let st = parse_status_kind(cols[0])
+            let old_p = cols[1].clone()
+            let new_p = if cols.len() >= 3 && st == .Renamed { cols[2].clone() } else { old_p.clone() }
+            if is_ignored_rel(new_p, options.walk) { continue }
+            scanned += 1
+            let old_b = if st == .Added || !head_exists { std.bytes.Bytes.new() } else { git_show_bytes(repo, "HEAD:$old_p") }
+            let new_b = if st == .Deleted { std.bytes.Bytes.new() } else { git_show_bytes(repo, ":0:$new_p") }
+            let fd = diffcore.diff_files(old_p, new_p, old_b.view_of(), new_b.view_of(), st, options.context)
+            diffs.push(move fd)
+            if st != .Deleted {
+                new_contents.insert(new_p.clone(), move new_b)
+            }
+        }
+        return DiffBundle {
+            diffs: move diffs,
+            new_contents: move new_contents,
+            all_contents: move all_contents,
+            scanned_files: scanned,
+            unchanged_files: 0,
+        }
+    }
+
+    // Case 3: working tree vs base_ref (or HEAD) + untracked files
+    let cmp_ref = match options.base_ref {
+        .Some(bref) => bref.clone()
+        .None => "HEAD"
+    }
+    let can_diff_ref = has_valid_ref(repo, cmp_ref)
+    if can_diff_ref {
+        let out = run_git_ok(repo, ["diff", "--name-status", "--no-color", cmp_ref.clone()])?
+        for raw in out.lines() {
+            let line = raw.trim()
+            if line.is_empty() { continue }
+            let cols = line.split("\t")
+            if cols.len() < 2 { continue }
+            let st = parse_status_kind(cols[0])
+            let old_p = cols[1].clone()
+            let new_p = if cols.len() >= 3 && st == .Renamed { cols[2].clone() } else { old_p.clone() }
+            if is_ignored_rel(new_p, options.walk) { continue }
+            seen_paths.insert(new_p.clone())
+            scanned += 1
+            let old_b = if st == .Added { std.bytes.Bytes.new() } else { git_show_bytes(repo, "$cmp_ref:$old_p") }
+            let abs_new = std.path.join(repo, new_p)
+            let new_b = if st == .Deleted {
+                std.bytes.Bytes.new()
+            } else {
+                read_file_bytes(abs_new, options.walk.max_file_bytes) ?? std.bytes.Bytes.new()
+            }
+            let fd = diffcore.diff_files(old_p, new_p, old_b.view_of(), new_b.view_of(), st, options.context)
+            diffs.push(move fd)
+            if st != .Deleted {
+                new_contents.insert(new_p.clone(), move new_b)
+            }
+        }
+    }
+
+    // Include untracked files (and staged-only additions on unborn HEAD).
+    let status_out = run_git_ok(repo, ["status", "--porcelain=v1", "-uall"])?
+    for raw in status_out.lines() {
+        if raw.len() < 4 { continue }
+        let code = raw[0..2]
+        let rel = raw[3..raw.len()].trim()
+        if rel.is_empty() || seen_paths.contains(rel) {
+            continue
+        }
+        if is_ignored_rel(rel, options.walk) {
+            continue
+        }
+        if code == "??" || (!can_diff_ref && (code.starts_with("A") || code.ends_with("A"))) {
+            let abs = std.path.join(repo, rel)
+            if read_file_bytes(abs, options.walk.max_file_bytes) is .Some(new_b) {
+                scanned += 1
+                let fd = diffcore.diff_files("", rel, empty.view_of(), new_b.view_of(), .Added, options.context)
+                diffs.push(move fd)
+                new_contents.insert(rel.clone(), move new_b)
+            }
+        }
+    }
+
+    DiffBundle {
+        diffs: move diffs,
+        new_contents: move new_contents,
+        all_contents: move all_contents,
+        scanned_files: scanned,
+        unchanged_files: 0,
+    }
+}
+
+/// Runs `git blame --porcelain` on a single 1-based line to attribute pre-existing errors.
+pub fn git_blame_line(repo: str, rel_path: str, line: u64) -> Option<BlameInfo> needs { std.sys.Process } {
+    if line == 0 || rel_path.is_empty() {
+        return .None
+    }
+    let range = "$line,$line"
+    let out = match try run_git(repo, ["blame", "--porcelain", "-L", range, "--", rel_path.clone()]) {
+        .Ok(o) => o
+        .Err(_) => return .None
+    }
+    if exit_code_of(out.status) != 0u8 {
+        return .None
+    }
+    let commit = ""
+    let author = ""
+    let summary = ""
+    let first = true
+    for raw in out.stdout.lines() {
+        if first {
+            first = false
+            let toks = raw.split(" ")
+            if toks.len() > 0 {
+                let sha = toks[0]
+                commit = if sha.len() > 10 { sha[0..10].clone() } else { sha.clone() }
+            }
+            continue
+        }
+        if raw.starts_with("author ") {
+            author = raw[7..raw.len()].trim()
+        } else if raw.starts_with("summary ") {
+            summary = raw[8..raw.len()].trim()
+        }
+    }
+    if commit.is_empty() || commit.starts_with("00000000") {
+        return .None
+    }
+    .Some(BlameInfo { commit: commit, author: author, summary: summary })
+}
+
+/// Detects files modified in 2+ Git worktrees and checks for overlapping edited lines.
+pub fn detect_worktree_conflicts(deltas: [WorktreeDelta]) -> Vec<WorktreeConflict> {
+    let conflicts: Vec<WorktreeConflict> = []
+    if deltas.len() < 2 {
+        return conflicts
+    }
+
+    // Map rel_path -> list of (worktree_idx, diff_idx).
+    let file_touches: Map<str, Vec<(u64, u64)>> = Map.new()
+    let wi: u64 = 0
+    while wi < deltas.len() {
+        let di: u64 = 0
+        while di < deltas[wi].diff.diffs.len() {
+            let fd = deltas[wi].diff.diffs[di]
+            if fd.status != .Unchanged {
+                let p = if !fd.new_path.is_empty() { fd.new_path } else { fd.old_path }
+                match file_touches.get_view(p) {
+                    .Some(prev) => {
+                        let next: Vec<(u64, u64)> = []
+                        for pair in prev {
+                            next.push(pair)
+                        }
+                        next.push((wi, di))
+                        file_touches.insert(p.clone(), move next)
+                    }
+                    .None => {
+                        file_touches.insert(p.clone(), [(wi, di)])
+                    }
+                }
+            }
+            di += 1
+        }
+        wi += 1
+    }
+
+    let paths = file_touches.keys_view()
+    for p in paths {
+        let touches = match file_touches.get_view(p) {
+            .Some(v) => v
+            .None => continue
+        }
+        if touches.len() < 2 {
+            continue
+        }
+        let wt_labels: Vec<str> = []
+        for (w_idx, _) in touches {
+            let info = deltas[w_idx].info
+            let label = if !info.branch.is_empty() { info.branch.clone() } else { info.path.clone() }
+            wt_labels.push(label)
+        }
+
+        // Pairwise hunk overlap check.
+        let overlap_set: Set<u64> = Set.new()
+        let overlap_lines: Vec<u64> = []
+        let a: u64 = 0
+        while a < touches.len() {
+            let (wa, da) = touches[a]
+            let ha = deltas[wa].diff.diffs[da].hunks.view_of()
+            let b = a + 1
+            while b < touches.len() {
+                let (wb, db) = touches[b]
+                let hb = deltas[wb].diff.diffs[db].hunks.view_of()
+                let hits = diffcore.hunks_overlap(ha, hb)
+                for ln in hits {
+                    if !overlap_set.contains(ln) {
+                        overlap_set.insert(ln)
+                        overlap_lines.push(ln)
+                    }
+                }
+                b += 1
+            }
+            a += 1
+        }
+        overlap_lines.sort()
+
+        let sev = if overlap_lines.len() > 0 { "HOT_OVERLAP" } else { "SAME_FILE_MODIFIED" }
+        let reason = if overlap_lines.len() > 0 {
+            "Overlapping lines modified across ${touches.len()} worktrees"
+        } else {
+            "Same file modified in ${touches.len()} worktrees (disjoint hunks)"
+        }
+        conflicts.push(WorktreeConflict {
+            rel_path: p.clone(),
+            worktrees: move wt_labels,
+            overlap_lines: move overlap_lines,
+            severity: sev,
+            reason: reason,
+        })
+    }
+
+    conflicts
+}

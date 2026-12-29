@@ -1,0 +1,125 @@
+namespace codebase
+
+priv fn bytes_str(s: str) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.new()
+    b.push_str(s)
+    b
+}
+
+test "scan_tree and diff_trees honor default and extra ignores in MemFs" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/a/src")?
+        std.sys.Fs.make_dir_all("/a/node_modules")?
+        std.sys.Fs.make_dir_all("/a/custom_skip")?
+        std.sys.write_text("/a/src/main.blood", "pub fn ok() -> u64 { 1 }\n")?
+        std.sys.write_text("/a/src/same.txt", "unchanged\n")?
+        std.sys.write_text("/a/node_modules/ignored.js", "console.log(1)\n")?
+        std.sys.write_text("/a/custom_skip/x.txt", "skip\n")?
+
+        std.sys.Fs.make_dir_all("/b/src")?
+        std.sys.Fs.make_dir_all("/b/node_modules")?
+        std.sys.write_text("/b/src/main.blood", "pub fn ok() -> u64 { 2 }\n")?
+        std.sys.write_text("/b/src/same.txt", "unchanged\n")?
+        std.sys.write_text("/b/src/added.txt", "new file\n")?
+        std.sys.write_text("/b/node_modules/ignored.js", "console.log(2)\n")?
+
+        let opts = WalkOptions { extra_ignores: ["custom_skip"] }
+        let entries = scan_tree("/a", opts)?
+        assert entries.len() == 2
+
+        let bundle = diff_trees("/a", "/b", opts, 2, true)?
+        assert bundle.diffs.len() == 2
+        assert bundle.unchanged_files == 1
+        assert bundle.all_contents.contains("src/same.txt")
+    }
+}
+
+test "detect_worktree_conflicts distinguishes HOT_OVERLAP vs SAME_FILE_MODIFIED" {
+    let base = bytes_str("1\n2\n3\n4\n5\n6\n7\n8\n")
+    let a_hot = bytes_str("1\nA2\n3\n4\n5\n6\n7\n8\n")
+    let b_hot = bytes_str("1\nB2\n3\n4\n5\n6\n7\n8\n")
+    let b_far = bytes_str("1\n2\n3\n4\n5\n6\nB7\n8\n")
+
+    let d1 = WorktreeDelta {
+        info: WorktreeInfo {
+            path: "/wt1", head: "abc", branch: "feat-a",
+            is_bare: false, is_detached: false, is_locked: false, is_prunable: false,
+        },
+        diff: DiffBundle {
+            diffs: [diffcore.diff_files("f.blood", "f.blood", base.view_of(), a_hot.view_of(), .Modified, 0)],
+            new_contents: Map.new(),
+            all_contents: Map.new(),
+            scanned_files: 1,
+            unchanged_files: 0,
+        },
+    }
+    let d2 = WorktreeDelta {
+        info: WorktreeInfo {
+            path: "/wt2", head: "abc", branch: "feat-b",
+            is_bare: false, is_detached: false, is_locked: false, is_prunable: false,
+        },
+        diff: DiffBundle {
+            diffs: [diffcore.diff_files("f.blood", "f.blood", base.view_of(), b_hot.view_of(), .Modified, 0)],
+            new_contents: Map.new(),
+            all_contents: Map.new(),
+            scanned_files: 1,
+            unchanged_files: 0,
+        },
+    }
+    let ds1: Vec<WorktreeDelta> = [d1.clone(), d2]
+    let hot = detect_worktree_conflicts(ds1.view_of())
+    assert hot.len() == 1
+    assert hot[0].severity == "HOT_OVERLAP"
+    assert hot[0].overlap_lines.len() > 0
+
+    let d3 = WorktreeDelta {
+        info: WorktreeInfo {
+            path: "/wt3", head: "abc", branch: "feat-c",
+            is_bare: false, is_detached: false, is_locked: false, is_prunable: false,
+        },
+        diff: DiffBundle {
+            diffs: [diffcore.diff_files("f.blood", "f.blood", base.view_of(), b_far.view_of(), .Modified, 0)],
+            new_contents: Map.new(),
+            all_contents: Map.new(),
+            scanned_files: 1,
+            unchanged_files: 0,
+        },
+    }
+    let ds2: Vec<WorktreeDelta> = [d1, d3]
+    let far = detect_worktree_conflicts(ds2.view_of())
+    assert far.len() == 1
+    assert far[0].severity == "SAME_FILE_MODIFIED"
+    assert far[0].overlap_lines.len() == 0
+}
+
+test "git_diff_bundle, list_worktrees, and git_blame_line work on real git repo" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.SystemEnv } {
+        let tmp = std.r#test.TempDir.with_prefix("bdiff_git_")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let repo = tmp.path()
+
+        let _ = run_git(repo, ["init", "-b", "main"])?
+        let _ = run_git(repo, ["config", "user.email", "test@example.com"])?
+        let _ = run_git(repo, ["config", "user.name", "Tester"])?
+
+        std.sys.write_text(std.path.join(repo, "app.blood"), "pub fn greet() -> str {\n    \"hi\"\n}\n")?
+        let _ = run_git(repo, ["add", "."])?
+        let _ = run_git(repo, ["commit", "-m", "initial commit"])?
+
+        // Modify working tree and verify diff + blame.
+        std.sys.write_text(std.path.join(repo, "app.blood"), "pub fn greet() -> str {\n    \"hello\"\n}\n")?
+        let bundle = git_diff_bundle(repo, GitDiffOptions { context: 2 })?
+        assert bundle.diffs.len() == 1
+        assert bundle.diffs[0].added == 1
+        assert bundle.diffs[0].deleted == 1
+
+        let wts = list_worktrees(repo)?
+        assert wts.len() >= 1
+
+        let blame = git_blame_line(repo, "app.blood", 1)
+        match blame {
+            .Some(bi) => assert bi.author == "Tester"
+            .None => assert false
+        }
+    }
+}

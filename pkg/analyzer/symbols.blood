@@ -1,0 +1,370 @@
+/// Cross-file removed/renamed symbol detection and dangling reference tracing.
+namespace analyzer
+
+priv fn is_sym_ident_byte(b: u8) -> bool {
+    (b >= 65u8 && b <= 90u8) ||
+    (b >= 97u8 && b <= 122u8) ||
+    (b >= 48u8 && b <= 57u8) ||
+    b == 95u8
+}
+
+priv fn is_sym_ident_start(b: u8) -> bool {
+    (b >= 65u8 && b <= 90u8) ||
+    (b >= 97u8 && b <= 122u8) ||
+    b == 95u8
+}
+
+priv fn skip_ws(line: [u8], mut i: u64) -> u64 {
+    while i < line.len() && (line[i] == 32u8 || line[i] == 9u8) {
+        i += 1
+    }
+    i
+}
+
+priv fn match_kw(line: [u8], pos: u64, kw: str) -> Option<u64> {
+    let kb: [u8] = kw
+    if pos + kb.len() > line.len() {
+        return .None
+    }
+    let j: u64 = 0
+    while j < kb.len() {
+        if line[pos + j] != kb[j] {
+            return .None
+        }
+        j += 1
+    }
+    let after = pos + kb.len()
+    if after >= line.len() || (line[after] != 32u8 && line[after] != 9u8) {
+        return .None
+    }
+    .Some(skip_ws(line, mut after))
+}
+
+priv fn read_ident(line: [u8], pos: u64) -> str {
+    if pos >= line.len() || !is_sym_ident_start(line[pos]) {
+        return ""
+    }
+    let end = pos + 1
+    while end < line.len() && is_sym_ident_byte(line[end]) {
+        end += 1
+    }
+    std.text.from_utf8_lossy(line[pos..end])
+}
+
+/// Extracts `(kind, name)` from a declaration line across Blood, Rust, Python, JS/TS, and Go.
+pub fn parse_decl_symbol(line_text: str) -> Option<(str, str)> {
+    let trimmed = line_text.trim()
+    let b: [u8] = trimmed
+    if b.len() == 0 {
+        return .None
+    }
+    // Skip comments.
+    if (b.len() >= 2 && b[0] == 47u8 && b[1] == 47u8) || b[0] == 35u8 {
+        return .None
+    }
+    let pos: u64 = 0
+    // Optional visibility/modifier prefixes.
+    let prefixes: Vec<str> = ["pub", "priv", "export", "default", "async", "unsafe", "extern"]
+    let progressed = true
+    while progressed {
+        progressed = false
+        for p in prefixes {
+            if match_kw(b, pos, p) is .Some(next) {
+                pos = next
+                progressed = true
+                break
+            }
+        }
+    }
+
+    let kws: Vec<str> = ["fn", "struct", "enum", "def", "class", "function", "func", "const", "type"]
+    for kw in kws {
+        if match_kw(b, pos, kw) is .Some(name_pos) {
+            let np = name_pos
+            // Go receiver method: func (r *Recv) MethodName(...)
+            if kw == "func" && np < b.len() && b[np] == 40u8 {
+                let k = np
+                while k < b.len() && b[k] != 41u8 {
+                    k += 1
+                }
+                if k < b.len() {
+                    np = skip_ws(b, mut (k + 1))
+                }
+            }
+            let name = read_ident(b, np)
+            if !name.is_empty() {
+                return .Some((kw.clone(), name))
+            }
+        }
+    }
+    .None
+}
+
+priv fn is_common_name(name: str) -> bool {
+    name.len() < 3 ||
+    name == "main" ||
+    name == "new" ||
+    name == "init" ||
+    name == "test" ||
+    name == "run" ||
+    name == "get" ||
+    name == "set" ||
+    name == "from" ||
+    name == "into" ||
+    name == "len" ||
+    name == "default"
+}
+
+priv fn collect_declared_names(data: [u8]) -> Set<str> {
+    let names: Set<str> = Set.new()
+    let spans = diffcore.split_lines(data)
+    for sp in spans {
+        let txt = diffcore.line_text(data, sp)
+        if parse_decl_symbol(txt) is .Some((_, name)) {
+            names.insert(move name)
+        }
+    }
+    names
+}
+
+/// Scans deleted lines across all `diffs` to identify removed or signature-changed symbols.
+pub fn extract_removed_symbols(
+    diffs: [diffcore.FileDiff],
+    new_files: Map<str, std.bytes.Bytes>,
+) -> Vec<RemovedSymbol> {
+    let removed: Vec<RemovedSymbol> = []
+    let seen: Set<str> = Set.new()
+
+    for fd in diffs {
+        if fd.is_binary || fd.hunks.len() == 0 {
+            continue
+        }
+        let target_path = if !fd.new_path.is_empty() { fd.new_path } else { fd.old_path }
+        let lang = detect_lang(target_path)
+        if lang == .Json || lang == .Toml || lang == .Other {
+            continue
+        }
+
+        // First record structural renames so dangling refs get exact rename suggestions.
+        let renamed_from: Map<str, str> = Map.new()
+        for sc in fd.structural {
+            if sc.kind == .Renamed && !sc.old_name.is_empty() && !sc.new_name.is_empty() {
+                renamed_from.insert(sc.old_name.clone(), sc.new_name.clone())
+                if !is_common_name(sc.old_name) {
+                    let key = "$target_path::${sc.old_name}"
+                    if !seen.contains(key) {
+                        seen.insert(key)
+                        removed.push(RemovedSymbol {
+                            name: sc.old_name.clone(),
+                            kind: sc.symbol_kind.clone(),
+                            file: if !fd.old_path.is_empty() { fd.old_path.clone() } else { target_path.clone() },
+                            old_line: sc.old_line,
+                            signature_only: false,
+                            old_line_text: sc.old_sig.clone(),
+                            renamed_to: sc.new_name.clone(),
+                        })
+                    }
+                }
+            }
+        }
+
+        // Collect all symbol declarations still present in the new version of this file.
+        let still_declared: Set<str> = match new_files.get_view(target_path) {
+            .Some(bytes) => collect_declared_names(bytes.view_of())
+            .None => Set.new()
+        }
+
+        for h in fd.hunks {
+            for ln in h.lines {
+                if ln.kind != .Delete {
+                    continue
+                }
+                if parse_decl_symbol(ln.text) is .Some((kind, name)) {
+                    if is_common_name(name) {
+                        continue
+                    }
+                    let key = "$target_path::$name"
+                    if seen.contains(key) {
+                        continue
+                    }
+                    seen.insert(key)
+                    let sig_only = still_declared.contains(name)
+                    let rto = match renamed_from.get_view(name) {
+                        .Some(v) => v.to_owned()
+                        .None => ""
+                    }
+                    removed.push(RemovedSymbol {
+                        name: name,
+                        kind: kind,
+                        file: if !fd.old_path.is_empty() { fd.old_path.clone() } else { target_path.clone() },
+                        old_line: ln.old_line,
+                        signature_only: sig_only,
+                        old_line_text: ln.text.trim(),
+                        renamed_to: rto,
+                    })
+                }
+            }
+        }
+    }
+    removed
+}
+
+priv fn find_word_outside_comments_strings(data: [u8], spans: [diffcore.LineSpan], lang: Lang, target: [u8]) -> Option<(u64, u64)> {
+    let is_hash = lang == .Python || lang == .Toml
+    let has_slash = lang != .Python && lang != .Toml
+    let line: u64 = 1
+    let col: u64 = 1
+    let i: u64 = 0
+    let n = data.len()
+
+    while i < n {
+        let b = data[i]
+        if b == 10u8 {
+            line += 1
+            col = 1
+            i += 1
+            continue
+        }
+        if is_hash && b == 35u8 {
+            while i < n && data[i] != 10u8 { i += 1 }
+            continue
+        }
+        if has_slash && b == 47u8 && i + 1 < n && data[i + 1] == 47u8 {
+            while i < n && data[i] != 10u8 { i += 1 }
+            continue
+        }
+        if has_slash && lang != .Blood && b == 47u8 && i + 1 < n && data[i + 1] == 42u8 {
+            i += 2
+            col += 2
+            while i + 1 < n {
+                if data[i] == 42u8 && data[i + 1] == 47u8 {
+                    i += 2
+                    col += 2
+                    break
+                }
+                if data[i] == 10u8 {
+                    line += 1
+                    col = 1
+                } else {
+                    col += 1
+                }
+                i += 1
+            }
+            continue
+        }
+        if b == 34u8 {
+            i += 1
+            col += 1
+            while i < n && data[i] != 34u8 {
+                if data[i] == 92u8 && i + 1 < n {
+                    if data[i + 1] == 10u8 { line += 1; col = 1 } else { col += 2 }
+                    i += 2
+                } else {
+                    if data[i] == 10u8 { line += 1; col = 1 } else { col += 1 }
+                    i += 1
+                }
+            }
+            if i < n { i += 1; col += 1 }
+            continue
+        }
+        // Word match check.
+        if i + target.len() <= n && b == target[0] {
+            let prev_ok = i == 0 || !is_sym_ident_byte(data[i - 1])
+            let after = i + target.len()
+            let next_ok = after >= n || !is_sym_ident_byte(data[after])
+            if prev_ok && next_ok {
+                let matched = true
+                let j: u64 = 1
+                while j < target.len() {
+                    if data[i + j] != target[j] {
+                        matched = false
+                        break
+                    }
+                    j += 1
+                }
+                if matched {
+                    // Check this isn't inside a declaration line itself (we already know symbol is gone from decls).
+                    let _ = spans.len()
+                    return .Some((line, col))
+                }
+            }
+        }
+        i += 1
+        col += 1
+    }
+    .None
+}
+
+/// Scans `files` for dangling references to non-signature-only removed symbols.
+pub fn find_broken_references(
+    removed: [RemovedSymbol],
+    files: Map<str, std.bytes.Bytes>,
+) -> Vec<Finding> {
+    let findings: Vec<Finding> = []
+    if removed.len() == 0 || files.len() == 0 {
+        return findings
+    }
+
+    let keys = files.keys_view()
+    for sym in removed {
+        if sym.signature_only || is_common_name(sym.name) {
+            continue
+        }
+        let target: [u8] = sym.name
+        for path in keys {
+            let lang = detect_lang(path)
+            if lang == .Json || lang == .Toml || lang == .Other {
+                continue
+            }
+            let bytes = match files.get_view(path) {
+                .Some(b) => b
+                .None => continue
+            }
+            let data = bytes.view_of()
+            if diffcore.is_binary(data) {
+                continue
+            }
+            let spans = diffcore.split_lines(data)
+            if find_word_outside_comments_strings(data, spans.view_of(), lang, target) is .Some((ln, col)) {
+                let snip = if ln > 0 && ln <= spans.len() {
+                    diffcore.line_text(data, spans[ln - 1]).trim()
+                } else {
+                    ""
+                }
+                let msg = if !sym.renamed_to.is_empty() {
+                    "Reference to renamed symbol `${sym.name}` (renamed to `${sym.renamed_to}` at ${sym.file}:${sym.old_line})"
+                } else {
+                    "Reference to removed symbol `${sym.name}` (${sym.kind} removed from ${sym.file}:${sym.old_line})"
+                }
+                let fix = if !sym.renamed_to.is_empty() {
+                    "Replace `${sym.name}` with `${sym.renamed_to}`"
+                } else {
+                    "Update or remove this reference to `${sym.name}`, or restore the declaration in ${sym.file}"
+                }
+                let expl = if !sym.renamed_to.is_empty() {
+                    "Symbol `${sym.name}` was renamed to `${sym.renamed_to}` at ${sym.file}:${sym.old_line}, leaving a dangling reference at $path:$ln"
+                } else {
+                    "Symbol `${sym.name}` was removed or renamed at ${sym.file}:${sym.old_line}, leaving a dangling reference at $path:$ln"
+                }
+                findings.push(Finding {
+                    code: "BROKEN_SYMBOL_REF",
+                    severity: .Error,
+                    file: path.clone(),
+                    line: ln,
+                    col: col,
+                    message: msg,
+                    snippet: snip,
+                    suggested_fix: fix,
+                    cause: RootCause.new(
+                        .CausedByRemovedSymbol,
+                        sym.file,
+                        sym.old_line,
+                        sym.name,
+                        expl,
+                    ),
+                })
+            }
+        }
+    }
+    findings
+}

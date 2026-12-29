@@ -1,0 +1,627 @@
+/// Structural diff engine: extracts function/type/class/symbol blocks with signatures,
+/// parameter counts, Blood `mut` parameter positions, and whitespace-normalized body hashes.
+namespace diffcore
+
+@derive(Copy, std.Eq, std.Show)
+pub enum StructChangeKind {
+    Added
+    Removed
+    Renamed
+    SignatureChanged
+    BodyModified
+}
+
+@derive(std.Eq)
+pub struct SymbolBlock {
+    pub kind: str
+    pub name: str
+    pub signature: str
+    pub params_count: i64
+    pub start_line: u64
+    pub end_line: u64
+    pub body_hash: u64
+    pub sig_hash: u64
+    pub mut_param_indices: Vec<u64>
+}
+
+@derive(std.Eq)
+pub struct StructuralChange {
+    pub kind: StructChangeKind
+    pub symbol_kind: str
+    pub old_name: str
+    pub new_name: str
+    pub old_line: u64
+    pub new_line: u64
+    pub old_sig: str
+    pub new_sig: str
+    pub old_params: i64
+    pub new_params: i64
+}
+
+priv fn is_ws_byte(b: u8) -> bool {
+    b == 32u8 || b == 9u8 || b == 13u8 || b == 10u8
+}
+
+priv fn is_ident_start_b(b: u8) -> bool {
+    (b >= 65u8 && b <= 90u8) ||
+    (b >= 97u8 && b <= 122u8) ||
+    b == 95u8
+}
+
+priv fn is_ident_b(b: u8) -> bool {
+    is_ident_start_b(b) || (b >= 48u8 && b <= 57u8)
+}
+
+priv fn is_python_path(path: str) -> bool {
+    let l = path.lower()
+    l.ends_with(".py") || l.ends_with(".pyi")
+}
+
+priv fn is_blood_path(path: str) -> bool {
+    path.lower().ends_with(".blood")
+}
+
+priv fn is_callable_kind(kind: str) -> bool {
+    kind == "fn" || kind == "def" || kind == "function" || kind == "func"
+}
+
+@overflow(wrap)
+priv fn hash_collapsed_ws(data: [u8]) -> u64 {
+    let h = 14695981039346656037u64
+    let prime = 1099511628211u64
+    let in_ws = true
+    let i: u64 = 0
+    while i < data.len() {
+        let b = data[i]
+        if is_ws_byte(b) {
+            if !in_ws {
+                h = (h ^ 32u64) * prime
+                in_ws = true
+            }
+        } else {
+            h = (h ^ b.to_u64()) * prime
+            in_ws = false
+        }
+        i += 1
+    }
+    h
+}
+
+priv fn leading_indent(line: [u8]) -> u64 {
+    let n: u64 = 0
+    let i: u64 = 0
+    while i < line.len() {
+        if line[i] == 32u8 {
+            n += 1
+        } else if line[i] == 9u8 {
+            n += 4
+        } else {
+            break
+        }
+        i += 1
+    }
+    n
+}
+
+priv fn skip_hws(b: [u8], mut i: u64) -> u64 {
+    while i < b.len() && (b[i] == 32u8 || b[i] == 9u8) {
+        i += 1
+    }
+    i
+}
+
+priv fn match_decl_kw(b: [u8], pos: u64, kw: str) -> Option<u64> {
+    let kb: [u8] = kw
+    if pos + kb.len() > b.len() {
+        return .None
+    }
+    let j: u64 = 0
+    while j < kb.len() {
+        if b[pos + j] != kb[j] {
+            return .None
+        }
+        j += 1
+    }
+    let after = pos + kb.len()
+    if after >= b.len() || (b[after] != 32u8 && b[after] != 9u8) {
+        return .None
+    }
+    .Some(skip_hws(b, mut after))
+}
+
+priv fn read_ident_str(b: [u8], pos: u64) -> (str, u64) {
+    if pos >= b.len() || !is_ident_start_b(b[pos]) {
+        return ("", pos)
+    }
+    let end = pos + 1
+    while end < b.len() && is_ident_b(b[end]) {
+        end += 1
+    }
+    (std.text.from_utf8_lossy(b[pos..end]), end)
+}
+
+/// Parses `(kind, name, after_name_offset)` from a single declaration line.
+priv fn parse_block_header(line_text: str) -> Option<(str, str, u64)> {
+    let b: [u8] = line_text
+    let pos = skip_hws(b, mut 0)
+    if pos >= b.len() {
+        return .None
+    }
+    if (pos + 1 < b.len() && b[pos] == 47u8 && b[pos + 1] == 47u8) || b[pos] == 35u8 {
+        return .None
+    }
+    let prefixes: Vec<str> = ["pub", "priv", "export", "default", "async", "unsafe", "extern", "static"]
+    let progressed = true
+    while progressed {
+        progressed = false
+        for p in prefixes {
+            if match_decl_kw(b, pos, p) is .Some(next) {
+                pos = next
+                progressed = true
+                break
+            }
+        }
+    }
+
+    let kws: Vec<str> = ["fn", "struct", "enum", "def", "class", "function", "func", "impl", "const", "type"]
+    for kw in kws {
+        if match_decl_kw(b, pos, kw) is .Some(name_pos) {
+            let np = name_pos
+            // Go receiver method: func (r *Recv) MethodName(...)
+            if kw == "func" && np < b.len() && b[np] == 40u8 {
+                let k = np
+                while k < b.len() && b[k] != 41u8 {
+                    k += 1
+                }
+                if k < b.len() {
+                    np = skip_hws(b, mut (k + 1))
+                }
+            }
+            let (name, after) = read_ident_str(b, np)
+            if !name.is_empty() {
+                return .Some((kw.clone(), name, after))
+            }
+        }
+    }
+    .None
+}
+
+/// Counts top-level comma-separated parameters inside `(...)` starting at `open_paren`.
+/// Also records 0-based indices of Blood parameters prefixed with `mut `.
+priv fn parse_params(data: [u8], open_paren: u64, is_blood: bool) -> (i64, Vec<u64>) {
+    let mut_indices: Vec<u64> = []
+    if open_paren >= data.len() || data[open_paren] != 40u8 {
+        return (-1i64, move mut_indices)
+    }
+    let i = open_paren + 1
+    let paren_depth: u64 = 0
+    let angle_depth: u64 = 0
+    let bracket_depth: u64 = 0
+    let brace_depth: u64 = 0
+    let count: i64 = 0
+    let seg_start = i
+    let seg_has_token = false
+
+    let mut_kw: [u8] = "mut"
+    let self_kw: [u8] = "self"
+    let close_pos = i
+    let found_close = false
+
+    while i < data.len() {
+        let ch = data[i]
+        // Skip line comments inside multiline signatures.
+        if ch == 47u8 && i + 1 < data.len() && data[i + 1] == 47u8 {
+            while i < data.len() && data[i] != 10u8 {
+                i += 1
+            }
+            continue
+        }
+        if ch == 40u8 {
+            paren_depth += 1
+            seg_has_token = true
+        } else if ch == 41u8 {
+            if paren_depth == 0 {
+                close_pos = i
+                found_close = true
+                break
+            }
+            paren_depth -= 1
+            seg_has_token = true
+        } else if ch == 60u8 {
+            angle_depth += 1
+            seg_has_token = true
+        } else if ch == 62u8 && angle_depth > 0 {
+            angle_depth -= 1
+            seg_has_token = true
+        } else if ch == 91u8 {
+            bracket_depth += 1
+            seg_has_token = true
+        } else if ch == 93u8 && bracket_depth > 0 {
+            bracket_depth -= 1
+            seg_has_token = true
+        } else if ch == 123u8 {
+            brace_depth += 1
+            seg_has_token = true
+        } else if ch == 125u8 && brace_depth > 0 {
+            brace_depth -= 1
+            seg_has_token = true
+        } else if ch == 44u8 && paren_depth == 0 && angle_depth == 0 && bracket_depth == 0 && brace_depth == 0 {
+            if seg_has_token {
+                let s = seg_start
+                while s < i && is_ws_byte(data[s]) { s += 1 }
+                // Skip bare `self` / `&self` / `mut self` receivers in Rust/Python.
+                let is_self = false
+                if s + self_kw.len() <= i {
+                    let s2 = s
+                    if data[s2] == 38u8 {
+                        s2 += 1
+                        while s2 < i && is_ws_byte(data[s2]) { s2 += 1 }
+                    }
+                    if s2 + 4 <= i && data[s2] == 115u8 && data[s2 + 1] == 101u8 && data[s2 + 2] == 108u8 && data[s2 + 3] == 102u8 {
+                        let after = s2 + 4
+                        if after == i || !is_ident_b(data[after]) {
+                            is_self = true
+                        }
+                    }
+                }
+                if !is_self {
+                    if is_blood && s + mut_kw.len() < i &&
+                       data[s] == 109u8 && data[s + 1] == 117u8 && data[s + 2] == 116u8 &&
+                       (data[s + 3] == 32u8 || data[s + 3] == 9u8) {
+                        mut_indices.push(count.to_u64())
+                    }
+                    count += 1
+                }
+            }
+            seg_start = i + 1
+            seg_has_token = false
+        } else if !is_ws_byte(ch) {
+            seg_has_token = true
+        }
+        i += 1
+    }
+
+    if !found_close {
+        return (-1i64, move mut_indices)
+    }
+
+    if seg_has_token {
+        let s = seg_start
+        while s < close_pos && is_ws_byte(data[s]) { s += 1 }
+        let is_self = false
+        if s + 4 <= close_pos {
+            let s2 = s
+            if data[s2] == 38u8 {
+                s2 += 1
+                while s2 < close_pos && is_ws_byte(data[s2]) { s2 += 1 }
+            }
+            if s2 + 4 <= close_pos && data[s2] == 115u8 && data[s2 + 1] == 101u8 && data[s2 + 2] == 108u8 && data[s2 + 3] == 102u8 {
+                let after = s2 + 4
+                if after == close_pos || !is_ident_b(data[after]) {
+                    is_self = true
+                }
+            }
+        }
+        if !is_self {
+            if is_blood && s + 3 < close_pos &&
+               data[s] == 109u8 && data[s + 1] == 117u8 && data[s + 2] == 116u8 &&
+               (data[s + 3] == 32u8 || data[s + 3] == 9u8) {
+                mut_indices.push(count.to_u64())
+            }
+            count += 1
+        }
+    }
+
+    (count, move mut_indices)
+}
+
+priv fn find_open_paren(data: [u8], from_pos: u64, line_end: u64) -> Option<u64> {
+    let i = from_pos
+    while i < line_end && i < data.len() {
+        let ch = data[i]
+        if ch == 40u8 {
+            return .Some(i)
+        }
+        if ch == 123u8 || ch == 59u8 || ch == 61u8 {
+            return .None
+        }
+        i += 1
+    }
+    .None
+}
+
+priv fn find_brace_block_end(data: [u8], spans: [LineSpan], start_idx: u64, is_blood: bool) -> u64 {
+    let depth: i64 = 0
+    let seen_open = false
+    let li = start_idx
+    while li < spans.len() {
+        let sp = spans[li]
+        let i = sp.start
+        let end = sp.end
+        while i < end {
+            let b = data[i]
+            if b == 47u8 && i + 1 < end && data[i + 1] == 47u8 {
+                break
+            }
+            if !is_blood && b == 47u8 && i + 1 < end && data[i + 1] == 42u8 {
+                i += 2
+                while i + 1 < end && !(data[i] == 42u8 && data[i + 1] == 47u8) {
+                    i += 1
+                }
+                i += 2
+                continue
+            }
+            if b == 34u8 {
+                i += 1
+                while i < end && data[i] != 34u8 {
+                    if data[i] == 92u8 && i + 1 < end { i += 2 } else { i += 1 }
+                }
+                if i < end { i += 1 }
+                continue
+            }
+            if b == 123u8 {
+                depth += 1
+                seen_open = true
+            } else if b == 125u8 {
+                depth -= 1
+                if seen_open && depth <= 0 {
+                    return li + 1
+                }
+            }
+            i += 1
+        }
+        if !seen_open && li == start_idx {
+            // Single-line declaration without braces (e.g. `const X = 1` or `type A = B`).
+            let txt = line_text(data, sp).trim()
+            if !txt.ends_with(",") && !txt.ends_with("(") {
+                return li + 1
+            }
+        }
+        if !seen_open && li > start_idx + 12 {
+            return li + 1
+        }
+        li += 1
+    }
+    spans.len()
+}
+
+priv fn find_python_block_end(data: [u8], spans: [LineSpan], start_idx: u64) -> u64 {
+    let base_sp = spans[start_idx]
+    let base_indent = leading_indent(data[base_sp.start..base_sp.end])
+    let last_non_empty = start_idx + 1
+    let li = start_idx + 1
+    while li < spans.len() {
+        let sp = spans[li]
+        let txt = line_text(data, sp).trim()
+        if txt.is_empty() {
+            li += 1
+            continue
+        }
+        let ind = leading_indent(data[sp.start..sp.end])
+        if ind <= base_indent {
+            return last_non_empty
+        }
+        last_non_empty = li + 1
+        li += 1
+    }
+    last_non_empty
+}
+
+/// Extracts top-level and member symbol blocks from `data`.
+pub fn extract_blocks(data: [u8], path_hint: str) -> Vec<SymbolBlock> {
+    let blocks: Vec<SymbolBlock> = []
+    if data.len() == 0 || is_binary(data) {
+        return blocks
+    }
+    let spans = split_lines(data)
+    let is_py = is_python_path(path_hint)
+    let is_bl = is_blood_path(path_hint)
+
+    let li: u64 = 0
+    while li < spans.len() {
+        let sp = spans[li]
+        let raw_line = line_text(data, sp)
+        if parse_block_header(raw_line) is .Some((kind, name, after_name)) {
+            let start_line = li + 1
+            let end_line = if is_py {
+                find_python_block_end(data, spans.view_of(), li)
+            } else {
+                find_brace_block_end(data, spans.view_of(), li, is_bl)
+            }
+            let params_count: i64 = -1i64
+            let mut_indices: Vec<u64> = []
+            if is_callable_kind(kind) {
+                let open_opt = find_open_paren(data, sp.start + after_name, sp.end)
+                if open_opt is .Some(op) {
+                    let (pc, mi) = parse_params(data, op, is_bl)
+                    params_count = pc
+                    mut_indices = move mi
+                }
+            }
+
+            let sig_str = raw_line.trim()
+            let sig_bytes: [u8] = sig_str
+            let sig_hash = hash_collapsed_ws(sig_bytes)
+
+            let body_start_off = if li + 1 < end_line && li + 1 < spans.len() {
+                spans[li + 1].start
+            } else {
+                sp.end
+            }
+            let body_end_off = if end_line > 0 && end_line <= spans.len() {
+                spans[end_line - 1].end
+            } else {
+                data.len()
+            }
+            let body_hash = if body_end_off > body_start_off {
+                hash_collapsed_ws(data[body_start_off..body_end_off])
+            } else {
+                0u64
+            }
+
+            blocks.push(SymbolBlock {
+                kind: kind,
+                name: name,
+                signature: sig_str,
+                params_count: params_count,
+                start_line: start_line,
+                end_line: end_line,
+                body_hash: body_hash,
+                sig_hash: sig_hash,
+                mut_param_indices: move mut_indices,
+            })
+        }
+        li += 1
+    }
+    blocks
+}
+
+/// Computes structural changes (Added, Removed, Renamed, SignatureChanged, BodyModified)
+/// between `old_data` and `new_data`.
+pub fn diff_structure(old_data: [u8], new_data: [u8], path_hint: str) -> Vec<StructuralChange> {
+    let changes: Vec<StructuralChange> = []
+    if is_binary(old_data) || is_binary(new_data) {
+        return changes
+    }
+    let old_blocks = extract_blocks(old_data, path_hint)
+    let new_blocks = extract_blocks(new_data, path_hint)
+    if old_blocks.len() == 0 && new_blocks.len() == 0 {
+        return changes
+    }
+
+    let old_matched: Vec<bool> = Vec.filled(old_blocks.len(), false)
+    let new_matched: Vec<bool> = Vec.filled(new_blocks.len(), false)
+
+    // Pass 1: exact (kind, name) matches.
+    let oi: u64 = 0
+    while oi < old_blocks.len() {
+        let ob = old_blocks[oi]
+        let ni: u64 = 0
+        while ni < new_blocks.len() {
+            if !new_matched[ni] && new_blocks[ni].kind == ob.kind && new_blocks[ni].name == ob.name {
+                old_matched[oi] = true
+                new_matched[ni] = true
+                let nb = new_blocks[ni]
+                if ob.sig_hash != nb.sig_hash {
+                    changes.push(StructuralChange {
+                        kind: .SignatureChanged,
+                        symbol_kind: ob.kind.clone(),
+                        old_name: ob.name.clone(),
+                        new_name: nb.name.clone(),
+                        old_line: ob.start_line,
+                        new_line: nb.start_line,
+                        old_sig: ob.signature.clone(),
+                        new_sig: nb.signature.clone(),
+                        old_params: ob.params_count,
+                        new_params: nb.params_count,
+                    })
+                } else if ob.body_hash != nb.body_hash {
+                    changes.push(StructuralChange {
+                        kind: .BodyModified,
+                        symbol_kind: ob.kind.clone(),
+                        old_name: ob.name.clone(),
+                        new_name: nb.name.clone(),
+                        old_line: ob.start_line,
+                        new_line: nb.start_line,
+                        old_sig: ob.signature.clone(),
+                        new_sig: nb.signature.clone(),
+                        old_params: ob.params_count,
+                        new_params: nb.params_count,
+                    })
+                }
+                break
+            }
+            ni += 1
+        }
+        oi += 1
+    }
+
+    // Pass 2: detect renames when unmatched old/new blocks share kind and non-empty body_hash.
+    oi = 0
+    while oi < old_blocks.len() {
+        if old_matched[oi] {
+            oi += 1
+            continue
+        }
+        let ob = old_blocks[oi]
+        if ob.body_hash != 0u64 {
+            let ni: u64 = 0
+            while ni < new_blocks.len() {
+                if !new_matched[ni] && new_blocks[ni].kind == ob.kind && new_blocks[ni].body_hash == ob.body_hash {
+                    old_matched[oi] = true
+                    new_matched[ni] = true
+                    let nb = new_blocks[ni]
+                    changes.push(StructuralChange {
+                        kind: .Renamed,
+                        symbol_kind: ob.kind.clone(),
+                        old_name: ob.name.clone(),
+                        new_name: nb.name.clone(),
+                        old_line: ob.start_line,
+                        new_line: nb.start_line,
+                        old_sig: ob.signature.clone(),
+                        new_sig: nb.signature.clone(),
+                        old_params: ob.params_count,
+                        new_params: nb.params_count,
+                    })
+                    break
+                }
+                ni += 1
+            }
+        }
+        oi += 1
+    }
+
+    // Pass 3: remaining unmatched removed and added blocks.
+    oi = 0
+    while oi < old_blocks.len() {
+        if !old_matched[oi] {
+            let ob = old_blocks[oi]
+            changes.push(StructuralChange {
+                kind: .Removed,
+                symbol_kind: ob.kind.clone(),
+                old_name: ob.name.clone(),
+                new_name: "",
+                old_line: ob.start_line,
+                new_line: 0,
+                old_sig: ob.signature.clone(),
+                new_sig: "",
+                old_params: ob.params_count,
+                new_params: -1i64,
+            })
+        }
+        oi += 1
+    }
+
+    let ni: u64 = 0
+    while ni < new_blocks.len() {
+        if !new_matched[ni] {
+            let nb = new_blocks[ni]
+            changes.push(StructuralChange {
+                kind: .Added,
+                symbol_kind: nb.kind.clone(),
+                old_name: "",
+                new_name: nb.name.clone(),
+                old_line: 0,
+                new_line: nb.start_line,
+                old_sig: "",
+                new_sig: nb.signature.clone(),
+                old_params: -1i64,
+                new_params: nb.params_count,
+            })
+        }
+        ni += 1
+    }
+
+    changes
+}
+
+/// Short string label for a `StructChangeKind`.
+pub fn struct_change_label(kind: StructChangeKind) -> str {
+    match kind {
+        .Added => "added"
+        .Removed => "removed"
+        .Renamed => "renamed"
+        .SignatureChanged => "signature_changed"
+        .BodyModified => "body_modified"
+    }
+}

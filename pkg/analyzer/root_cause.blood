@@ -1,0 +1,202 @@
+/// Root-cause correlation connecting compiler diagnostics and errors to diff hunks,
+/// removed symbols, or unclosed delimiters earlier in the same file.
+namespace analyzer
+
+priv fn is_word_char(b: u8) -> bool {
+    (b >= 65u8 && b <= 90u8) ||
+    (b >= 97u8 && b <= 122u8) ||
+    (b >= 48u8 && b <= 57u8) ||
+    b == 95u8
+}
+
+priv fn contains_word(haystack: str, needle: str) -> bool {
+    let hb: [u8] = haystack
+    let nb: [u8] = needle
+    if nb.len() == 0 || nb.len() > hb.len() {
+        return false
+    }
+    let limit = hb.len() - nb.len()
+    let i: u64 = 0
+    while i <= limit {
+        let prev_ok = i == 0 || !is_word_char(hb[i - 1])
+        let after = i + nb.len()
+        let next_ok = after >= hb.len() || !is_word_char(hb[after])
+        if prev_ok && next_ok && hb[i] == nb[0] {
+            let matched = true
+            let j: u64 = 1
+            while j < nb.len() {
+                if hb[i + j] != nb[j] {
+                    matched = false
+                    break
+                }
+                j += 1
+            }
+            if matched {
+                return true
+            }
+        }
+        i += 1
+    }
+    false
+}
+
+priv fn blood_hint_for_code(code: str, msg: str) -> str {
+    if code == "untyped_literal" || msg.contains("untyped literal") {
+        "Annotate or suffix numeric literal (e.g. `let x: u64 = 5` or `5u64`)"
+    } else if code == "unbound_name" || msg.contains("unbound") {
+        "Check spelling, module path (`.` not `::`), or whether the symbol was renamed/removed"
+    } else if code == "moved_read_param" || msg.contains("moved") {
+        "Pass with `move` or clone before reuse; borrow-only params cannot be moved out"
+    } else if code == "service_wiring" || msg.contains("needs {") {
+        "Add the missing service to `needs { ... }` or `provide { ... }` it at the root"
+    } else if code == "syntax_error" || msg.contains("syntax error") {
+        "Check for `/* */` comments, `let mut`, `as` casts, or unclosed delimiters above"
+    } else if code == "dot_call" {
+        "Use `.Some(x)`/`.None` leading-dot syntax or check receiver method name"
+    } else if code == "loop_arity_mismatch" {
+        "Ensure `continue(...)` passes every loop state variable in order"
+    } else {
+        ""
+    }
+}
+
+priv fn find_diff_for_file(diffs: [diffcore.FileDiff], path: str) -> Option<u64> {
+    let i: u64 = 0
+    while i < diffs.len() {
+        let fd = diffs[i]
+        if fd.new_path == path || fd.old_path == path ||
+           (!fd.new_path.is_empty() && path.ends_with(fd.new_path)) ||
+           (!path.is_empty() && fd.new_path.ends_with(path)) {
+            return .Some(i)
+        }
+        i += 1
+    }
+    .None
+}
+
+/// Enriches compiler/unattributed findings with concrete root-cause explanations and fix hints.
+pub fn attribute_root_causes(
+    mut findings: Vec<Finding>,
+    diffs: [diffcore.FileDiff],
+    removed: [RemovedSymbol],
+) {
+    // Index earliest unclosed delimiter/string per file.
+    let unclosed_line: Map<str, u64> = Map.new()
+    for f in findings {
+        if f.code == "UNCLOSED_DELIMITER" || f.code == "UNCLOSED_STRING" || f.code == "UNCLOSED_COMMENT" {
+            match unclosed_line.get_view(f.file) {
+                .Some(prev) => {
+                    if f.line > 0 && f.line < prev {
+                        unclosed_line.insert(f.file.clone(), f.line)
+                    }
+                }
+                .None => {
+                    if f.line > 0 {
+                        unclosed_line.insert(f.file.clone(), f.line)
+                    }
+                }
+            }
+        }
+    }
+
+    let i: u64 = 0
+    while i < findings.len() {
+        let f_code = findings[i].code.clone()
+        let f_msg = findings[i].message.clone()
+        let f_file = findings[i].file.clone()
+        let f_line = findings[i].line
+        let f_fix_empty = findings[i].suggested_fix.is_empty()
+        let f_cause_kind = findings[i].cause.kind
+
+        if f_fix_empty {
+            let hint = blood_hint_for_code(f_code, f_msg)
+            if !hint.is_empty() {
+                findings[i].suggested_fix = hint
+            }
+        }
+
+        if f_cause_kind == .CompilerDiagnostic {
+            // 1. Check if message references a removed or signature-changed symbol.
+            let matched_sym: Option<RemovedSymbol> = for sym in removed {
+                if contains_word(f_msg, sym.name) {
+                    break .Some(sym.clone())
+                }
+            } else {
+                .None
+            }
+            let assigned = false
+            if matched_sym is .Some(sym) {
+                let expl = if !sym.renamed_to.is_empty() {
+                    "Symbol `${sym.name}` was renamed to `${sym.renamed_to}` at ${sym.file}:${sym.old_line}"
+                } else if sym.signature_only {
+                    "Symbol `${sym.name}` signature was modified at ${sym.file}:${sym.old_line}"
+                } else {
+                    "Symbol `${sym.name}` was removed or renamed at ${sym.file}:${sym.old_line}"
+                }
+                findings[i].cause = RootCause.new(
+                    .CausedByRemovedSymbol,
+                    sym.file,
+                    sym.old_line,
+                    sym.name,
+                    expl,
+                )
+                if !sym.renamed_to.is_empty() && findings[i].suggested_fix.is_empty() {
+                    findings[i].suggested_fix = "Replace `${sym.name}` with `${sym.renamed_to}`"
+                }
+                assigned = true
+            }
+
+            // 2. Check if an earlier unclosed delimiter/string in the same file likely caused it.
+            if !assigned {
+                if unclosed_line.get_view(f_file) is .Some(open_ln) {
+                    if open_ln > 0 && f_line >= open_ln {
+                        findings[i].cause = RootCause.new(
+                            .CausedByUnclosedDelimiter,
+                            f_file,
+                            open_ln,
+                            "",
+                            "Likely cascaded from unclosed delimiter/string at ${f_file}:$open_ln",
+                        )
+                        assigned = true
+                    }
+                }
+            }
+
+            // 3. Check if finding sits inside or within 2 lines of a diff hunk.
+            if !assigned && f_line > 0 {
+                if find_diff_for_file(diffs, f_file) is .Some(d_idx) {
+                    let fd = diffs[d_idx]
+                    if diffcore.hunk_for_line(fd.hunks.view_of(), f_line, 2) is .Some(h_idx) {
+                        let h = fd.hunks[h_idx]
+                        let hint_s = if h.header_hint.is_empty() {
+                            ""
+                        } else {
+                            " in `${h.header_hint}`"
+                        }
+                        let end_ln = h.new_start + (if h.new_count == 0 { 0 } else { h.new_count - 1 })
+                        findings[i].cause = RootCause.new(
+                            .IntroducedInDiff,
+                            fd.new_path,
+                            f_line,
+                            h.header_hint,
+                            "Inside changed hunk ${h.new_start}-${end_ln}$hint_s",
+                        )
+                        assigned = true
+                    }
+                }
+            }
+
+            // 4. Otherwise mark as pre-existing outside the diff.
+            if !assigned {
+                findings[i].cause = RootCause.new(
+                    .PreExisting,
+                    f_file,
+                    f_line,
+                    "",
+                    "Outside current diff hunks (pre-existing code)",
+                )
+            }
+        }
+        i += 1
+    }
+}

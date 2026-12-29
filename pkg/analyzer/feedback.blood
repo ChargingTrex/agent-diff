@@ -1,0 +1,166 @@
+/// Structured feedback generator for AI coding agents: separates primary root causes
+/// from cascading errors, aggregates mistake patterns, and orders concrete next actions.
+namespace analyzer
+
+@derive(std.Eq)
+pub struct MistakePattern {
+    pub code: str
+    pub count: u64
+    pub rule_summary: str
+}
+
+@derive(std.Eq)
+pub struct AgentAction {
+    pub priority: u64
+    pub file: str
+    pub line: u64
+    pub action: str
+    pub reason: str
+}
+
+@derive(std.Eq)
+pub struct AgentFeedback {
+    pub root_cause_count: u64
+    pub cascading_count: u64
+    pub patterns: Vec<MistakePattern>
+    pub next_actions: Vec<AgentAction>
+}
+
+priv fn rule_for_code(code: str) -> str {
+    match code {
+        "BLOOD_BLOCK_COMMENT" => "Use `//` line comments; Blood v0.0.26 has no `/* */` block comments."
+        "BLOOD_LET_MUT" => "Omit `mut` on `let` bindings; Blood locals are mutable by default."
+        "BLOOD_AS_CAST" => "Replace `x as T` with explicit `.to_T()` conversion methods."
+        "BLOOD_DERIVE_CLONE" => "Never put `Clone` inside `@derive(...)` in Blood v0.0.26."
+        "BLOOD_RUST_PATH_SEP" => "Use `.` instead of `::` for module and type paths in Blood."
+        "BLOOD_BARE_VARIANT" => "Use leading-dot enum variants: `.Some(x)`, `.Ok(v)`, `.Err(e)`."
+        "BLOOD_MISSING_MUT_ARG" => "Always pass `mut arg` at Blood call sites for `mut` parameters."
+        "BLOOD_SILENT_CLONE" => "Avoid `.append_cloned(`; prefer `Vec.append_move` or `Vec.append_copy`."
+        "MERGE_CONFLICT" => "Resolve all Git merge conflict markers before building or committing."
+        "UNCLOSED_DELIMITER" | "MISMATCHED_DELIMITER" | "UNMATCHED_DELIMITER" => "Fix the earliest unclosed delimiter first; downstream syntax errors often disappear."
+        "UNCLOSED_STRING" | "UNCLOSED_COMMENT" => "Close the string/comment literal at its opening line."
+        "JSON_SYNTAX" => "Keep JSON strictly RFC 8259 compliant (no trailing commas or trailing tokens)."
+        "BROKEN_SYMBOL_REF" => "Update all call sites whenever renaming or deleting a symbol."
+        "SIGNATURE_ARITY_MISMATCH" => "Update every caller after adding or removing function parameters."
+        "DUPLICATE_SYMBOL" => "Keep symbol names unique within each file/namespace."
+        "SELF_ASSIGNMENT" => "Verify assignment RHS; assigning a variable to itself is usually a typo."
+        "REDUNDANT_COMPARISON" => "Verify comparison operands; comparing a variable to itself is always constant."
+        "FLOAT_NAN_EQ" => "Use `.is_nan()` instead of `== NaN` / `!= NaN`."
+        "UNREACHABLE_CODE" => "Remove dead code after unconditional `return`/`break`/`continue`/`fail`."
+        "WORKTREE_CONFLICT" => "Coordinate or rebase worktrees editing overlapping lines before merging."
+        "DEBUG_LEFTOVER" => "Strip temporary debug statements before finalizing changes."
+        _ => "Check the reported root-cause location and fix before retrying."
+    }
+}
+
+priv fn action_priority(f: Finding) -> u64 {
+    if f.severity == .Warning {
+        return 5u64
+    }
+    match f.code {
+        "MERGE_CONFLICT" | "UNCLOSED_DELIMITER" | "MISMATCHED_DELIMITER" | "UNMATCHED_DELIMITER" | "UNCLOSED_STRING" | "UNCLOSED_COMMENT" | "JSON_SYNTAX" => 1u64
+        "BROKEN_SYMBOL_REF" | "SIGNATURE_ARITY_MISMATCH" | "WORKTREE_CONFLICT" | "DUPLICATE_SYMBOL" => 2u64
+        "BLOOD_BLOCK_COMMENT" | "BLOOD_LET_MUT" | "BLOOD_AS_CAST" | "BLOOD_DERIVE_CLONE" | "BLOOD_RUST_PATH_SEP" | "BLOOD_MISSING_MUT_ARG" => 3u64
+        _ => 4u64
+    }
+}
+
+/// Returns an empty `AgentFeedback` summary.
+pub fn AgentFeedback.empty() -> AgentFeedback {
+    AgentFeedback {
+        root_cause_count: 0,
+        cascading_count: 0,
+        patterns: [],
+        next_actions: [],
+    }
+}
+
+/// Builds structured, priority-ordered feedback from `findings` to reduce repeated agent mistakes.
+pub fn build_feedback(findings: [Finding]) -> AgentFeedback {
+    let root_count: u64 = 0
+    let casc_count: u64 = 0
+    let counts: Map<str, u64> = Map.new()
+    let code_order: Vec<str> = []
+    let seen_actions: Set<str> = Set.new()
+    let actions: Vec<AgentAction> = []
+
+    for f in findings {
+        let is_cascading = (f.cause.kind == .CausedByUnclosedDelimiter && f.line > f.cause.source_line) ||
+                           (f.cause.kind == .CausedByMergeConflict && f.line > f.cause.source_line)
+        if is_cascading {
+            casc_count += 1
+        } else {
+            root_count += 1
+        }
+
+        match counts.get_view(f.code) {
+            .Some(prev) => counts.insert(f.code.clone(), prev + 1)
+            .None => {
+                counts.insert(f.code.clone(), 1)
+                code_order.push(f.code.clone())
+            }
+        }
+
+        let target_file = if !f.cause.source_file.is_empty() && f.cause.kind == .CausedByUnclosedDelimiter {
+            f.cause.source_file.clone()
+        } else {
+            f.file.clone()
+        }
+        let target_line = if f.cause.source_line > 0 && f.cause.kind == .CausedByUnclosedDelimiter {
+            f.cause.source_line
+        } else {
+            f.line
+        }
+        let dedup = "$target_file:$target_line:${f.code}"
+        if !seen_actions.contains(dedup) {
+            seen_actions.insert(dedup)
+            let act_text = if !f.suggested_fix.is_empty() {
+                f.suggested_fix.clone()
+            } else {
+                rule_for_code(f.code)
+            }
+            actions.push(AgentAction {
+                priority: action_priority(f),
+                file: target_file,
+                line: target_line,
+                action: act_text,
+                reason: "${f.code}: ${f.message}",
+            })
+        }
+    }
+
+    let patterns: Vec<MistakePattern> = []
+    for code in code_order {
+        let c = counts.get_view(code) ?? 0
+        patterns.push(MistakePattern {
+            code: code.clone(),
+            count: c,
+            rule_summary: rule_for_code(code),
+        })
+    }
+
+    // Sort patterns by descending count, actions by ascending priority then file/line.
+    patterns.sort_by(|a, b| {
+        if a.count > b.count { .Less }
+        else if a.count < b.count { .Greater }
+        else { .Equal }
+    })
+    actions.sort_by(|a, b| {
+        if a.priority < b.priority { .Less }
+        else if a.priority > b.priority { .Greater }
+        else if a.line < b.line { .Less }
+        else if a.line > b.line { .Greater }
+        else { .Equal }
+    })
+
+    if actions.len() > 12 {
+        actions.truncate(12)
+    }
+
+    AgentFeedback {
+        root_cause_count: root_count,
+        cascading_count: casc_count,
+        patterns: move patterns,
+        next_actions: move actions,
+    }
+}

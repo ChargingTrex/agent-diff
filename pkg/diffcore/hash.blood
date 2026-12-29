@@ -1,0 +1,111 @@
+/// Hashing, byte equality, binary detection, and zero-copy line span indexing.
+namespace diffcore
+
+priv const FNV_OFFSET: u64 = 14695981039346656037u64
+priv const FNV_PRIME: u64 = 1099511628211u64
+priv const BINARY_SCAN_LIMIT: u64 = 8192u64
+
+/// Computes a 64-bit FNV-1a hash of `data`.
+@overflow(wrap)
+pub fn fnv1a_64(data: [u8]) -> u64 {
+    let h = FNV_OFFSET
+    let i: u64 = 0
+    let n = data.len()
+    while i < n {
+        h = (h ^ data[i].to_u64()) * FNV_PRIME
+        i += 1
+    }
+    h
+}
+
+/// Checks byte-for-byte equality of two slices.
+pub fn bytes_equal(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    let i: u64 = 0
+    let n = a.len()
+    while i < n {
+        if a[i] != b[i] {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+/// Heuristic binary check: returns `true` if a NUL byte appears within the first 8 KiB.
+pub fn is_binary(data: [u8]) -> bool {
+    let limit = if data.len() < BINARY_SCAN_LIMIT { data.len() } else { BINARY_SCAN_LIMIT }
+    let i: u64 = 0
+    while i < limit {
+        if data[i] == 0u8 {
+            return true
+        }
+        i += 1
+    }
+    false
+}
+
+/// Zero-copy slice bounds and FNV-1a hash for a single line inside a source byte buffer.
+@derive(Copy, std.Eq)
+pub struct LineSpan {
+    pub start: u64
+    pub end: u64
+    pub hash: u64
+}
+
+/// Splits `data` into `LineSpan`s on `\n` (stripping optional trailing `\r`), hashing inline.
+@overflow(wrap)
+pub fn split_lines(data: [u8]) -> Vec<LineSpan> {
+    let out: Vec<LineSpan> = Vec.with_capacity(data.len() / 32 + 1)
+    let n = data.len()
+    if n == 0 {
+        return out
+    }
+    let start: u64 = 0
+    let h = FNV_OFFSET
+    let i: u64 = 0
+    while i < n {
+        let b = data[i]
+        if b == 10u8 {
+            let end = if i > start && data[i - 1] == 13u8 { i - 1 } else { i }
+            // Compute hash cleanly without trailing CR when CRLF was present.
+            let line_h = if end < i { fnv1a_64(data[start..end]) } else { h }
+            out.push(LineSpan { start: start, end: end, hash: line_h })
+            start = i + 1
+            h = FNV_OFFSET
+        } else {
+            h = (h ^ b.to_u64()) * FNV_PRIME
+        }
+        i += 1
+    }
+    if start < n {
+        let end = if n > start && data[n - 1] == 13u8 { n - 1 } else { n }
+        let line_h = if end < n { fnv1a_64(data[start..end]) } else { h }
+        out.push(LineSpan { start: start, end: end, hash: line_h })
+    }
+    out
+}
+
+/// Decodes a `LineSpan` into an owned UTF-8 `str`, replacing ill-formed bytes with U+FFFD.
+pub fn line_text(data: [u8], span: LineSpan) -> str {
+    if span.end <= span.start || span.start >= data.len() {
+        return ""
+    }
+    let end = if span.end > data.len() { data.len() } else { span.end }
+    std.text.from_utf8_lossy(data[span.start..end])
+}
+
+/// Exact equality check between two line spans (hash fast-path followed by byte comparison).
+pub fn line_eq(a_data: [u8], a_span: LineSpan, b_data: [u8], b_span: LineSpan) -> bool {
+    if a_span.hash != b_span.hash {
+        return false
+    }
+    let a_len = a_span.end - a_span.start
+    let b_len = b_span.end - b_span.start
+    if a_len != b_len {
+        return false
+    }
+    bytes_equal(a_data[a_span.start..a_span.end], b_data[b_span.start..b_span.end])
+}

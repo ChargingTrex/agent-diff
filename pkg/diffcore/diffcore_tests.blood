@@ -1,0 +1,194 @@
+namespace diffcore
+
+priv fn b(s: str) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    out.push_str(s)
+    out
+}
+
+test "identical inputs produce zero hunks and Unchanged status" {
+    let text = b("alpha\nbeta\ngamma\n")
+    let fd = diff_files("a.txt", "b.txt", text.view_of(), text.view_of(), .Modified, 3)
+    assert fd.status == .Unchanged
+    assert fd.hunks.len() == 0
+    assert fd.added == 0
+    assert fd.deleted == 0
+}
+
+test "single-line edit produces accurate hunk and counts" {
+    let old = b("line1\nline2\nline3\nline4\n")
+    let new = b("line1\nline2_mod\nline3\nline4\n")
+    let fd = diff_files("a.txt", "a.txt", old.view_of(), new.view_of(), .Modified, 1)
+    assert fd.status == .Modified
+    assert fd.added == 1
+    assert fd.deleted == 1
+    assert fd.hunks.len() == 1
+    let h = fd.hunks[0]
+    assert h.old_start == 1
+    assert h.new_start == 1
+    assert h.old_count == 3
+    assert h.new_count == 3
+}
+
+test "empty to non-empty and non-empty to empty" {
+    let empty = b("")
+    let content = b("one\ntwo\nthree\n")
+    let added = diff_files("", "new.txt", empty.view_of(), content.view_of(), .Added, 3)
+    assert added.status == .Added
+    assert added.added == 3
+    assert added.deleted == 0
+    assert added.hunks.len() == 1
+
+    let deleted = diff_files("old.txt", "", content.view_of(), empty.view_of(), .Deleted, 3)
+    assert deleted.status == .Deleted
+    assert deleted.added == 0
+    assert deleted.deleted == 3
+    assert deleted.hunks.len() == 1
+}
+
+test "multi-hunk split and merge with context" {
+    let old = b("1\n2\n3\n4\n5\n6\n7\n8\n9\n10\n11\n12\n")
+    let new = b("1\nTWO\n3\n4\n5\n6\n7\n8\n9\n10\nELEVEN\n12\n")
+    let split = diff_bytes(old.view_of(), new.view_of(), 1)
+    assert split.len() == 2
+    let merged = diff_bytes(old.view_of(), new.view_of(), 5)
+    assert merged.len() == 1
+}
+
+test "CRLF lines are normalized when hashing and comparing" {
+    let lf = b("a\nb\nc\n")
+    let crlf = b("a\r\nb\r\nc\r\n")
+    let hunks = diff_bytes(lf.view_of(), crlf.view_of(), 3)
+    assert hunks.len() == 0
+}
+
+test "binary NUL byte detection" {
+    let bin = std.bytes.Bytes.new()
+    bin.push_byte(65u8)
+    bin.push_byte(0u8)
+    bin.push_byte(66u8)
+    assert is_binary(bin.view_of())
+    let txt = b("hello world\n")
+    assert !is_binary(txt.view_of())
+    let fd = diff_files("a.bin", "b.bin", bin.view_of(), txt.view_of(), .Modified, 3)
+    assert fd.is_binary
+    assert fd.hunks.len() == 0
+}
+
+test "header_hint finds enclosing declaration" {
+    let old = b("pub fn compute(x: u64) -> u64 {\n    let a = 1\n    let b = 2\n    a + b\n}\n")
+    let new = b("pub fn compute(x: u64) -> u64 {\n    let a = 1\n    let b = 3\n    a + b\n}\n")
+    let hunks = diff_bytes(old.view_of(), new.view_of(), 0)
+    assert hunks.len() == 1
+    assert hunks[0].header_hint.contains("pub fn compute")
+}
+
+test "large diff beyond MAX_EDIT_DISTANCE uses bounded fallback cleanly" {
+    let old = std.bytes.Bytes.new()
+    let new = std.bytes.Bytes.new()
+    let i: u64 = 0
+    while i < 600 {
+        old.push_str("old_")
+        old.push_u64(i)
+        old.push_str("\n")
+        new.push_str("new_")
+        new.push_u64(i)
+        new.push_str("\n")
+        i += 1
+    }
+    let hunks = diff_bytes(old.view_of(), new.view_of(), 2)
+    assert hunks.len() == 1
+}
+
+test "hunks_overlap flags colliding lines" {
+    let base = b("1\n2\n3\n4\n5\n6\n7\n8\n")
+    let wt_a = b("1\nA2\n3\n4\n5\n6\n7\n8\n")
+    let wt_b = b("1\nB2\n3\n4\n5\n6\n7\n8\n")
+    let wt_c = b("1\n2\n3\n4\n5\n6\nC7\n8\n")
+    let ha = diff_bytes(base.view_of(), wt_a.view_of(), 0)
+    let hb = diff_bytes(base.view_of(), wt_b.view_of(), 0)
+    let hc = diff_bytes(base.view_of(), wt_c.view_of(), 0)
+    let ab = hunks_overlap(ha.view_of(), hb.view_of())
+    assert ab.len() > 0
+    assert ab[0] == 2
+    let ac = hunks_overlap(ha.view_of(), hc.view_of())
+    assert ac.len() == 0
+}
+
+test "extract_blocks parses Blood mut params and Python indentation" {
+    let bl = b("pub fn update(a: u64, mut buf: Vec<u8>) {\n    buf.push(a.to_u8())\n}\n")
+    let blocks = extract_blocks(bl.view_of(), "mod.blood")
+    assert blocks.len() == 1
+    assert blocks[0].name == "update"
+    assert blocks[0].params_count == 2i64
+    assert blocks[0].mut_param_indices.len() == 1
+    assert blocks[0].mut_param_indices[0] == 1
+
+    let py = b("def greet(self, name, loud=False):\n    return name\n\ndef other():\n    return 1\n")
+    let pblocks = extract_blocks(py.view_of(), "app.py")
+    assert pblocks.len() == 2
+    assert pblocks[0].name == "greet"
+    assert pblocks[0].params_count == 2i64
+    assert pblocks[0].end_line == 2
+    assert pblocks[1].name == "other"
+    assert pblocks[1].params_count == 0i64
+}
+
+test "diff_structure detects Renamed, SignatureChanged, BodyModified, Added, Removed" {
+    let old = b(r#"pub fn helper_old(x: u64) -> u64 {
+    x + 1
+}
+
+pub fn calc(a: u64, b: u64) -> u64 {
+    a + b
+}
+
+pub fn body_fn() -> u64 {
+    1
+}
+
+pub fn gone_fn() -> u64 {
+    99
+}
+"#)
+    let new = b(r#"pub fn helper_new(x: u64) -> u64 {
+    x + 1
+}
+
+pub fn calc(a: u64, b: u64, c: u64) -> u64 {
+    a + b + c
+}
+
+pub fn body_fn() -> u64 {
+    2
+}
+
+pub fn brand_new() -> u64 {
+    42
+}
+"#)
+    let changes = diff_structure(old.view_of(), new.view_of(), "lib.blood")
+    let saw_renamed = false
+    let saw_sig = false
+    let saw_body = false
+    let saw_removed = false
+    let saw_added = false
+    for c in changes {
+        if c.kind == .Renamed && c.old_name == "helper_old" && c.new_name == "helper_new" {
+            saw_renamed = true
+        } else if c.kind == .SignatureChanged && c.old_name == "calc" && c.old_params == 2i64 && c.new_params == 3i64 {
+            saw_sig = true
+        } else if c.kind == .BodyModified && c.old_name == "body_fn" {
+            saw_body = true
+        } else if c.kind == .Removed && c.old_name == "gone_fn" {
+            saw_removed = true
+        } else if c.kind == .Added && c.new_name == "brand_new" {
+            saw_added = true
+        }
+    }
+    assert saw_renamed
+    assert saw_sig
+    assert saw_body
+    assert saw_removed
+    assert saw_added
+}

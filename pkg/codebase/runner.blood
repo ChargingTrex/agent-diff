@@ -1,0 +1,96 @@
+/// Optional compiler/typechecker command runner for enriching static findings.
+namespace codebase
+
+priv const COMPILER_TIMEOUT_NS: u64 = 60_000_000_000u64
+
+pub struct CompilerRun {
+    pub tool_name: str
+    pub exit_code: u8
+    pub stdout: str
+    pub stderr: str
+    pub available: bool
+}
+
+priv fn exit_of(status: std.sys.Exit) -> u8 {
+    match status {
+        .Code { code } => code
+        .Signal { number } => 128u8 + (if number > 127u8 { 127u8 } else { number })
+        .Unknown => 255u8
+    }
+}
+
+priv fn exists_in(root: str, name: str) -> bool needs { std.sys.Fs } {
+    let p = std.path.join(root, name)
+    match try std.sys.Fs.exists(p) {
+        .Ok(yes) => yes
+        .Err(_) => false
+    }
+}
+
+priv fn detect_tool(root: str) -> str needs { std.sys.Fs } {
+    if exists_in(root, "workspace.blood") || exists_in(root, "package.blood") {
+        "blood"
+    } else if exists_in(root, "Cargo.toml") {
+        "cargo"
+    } else if exists_in(root, "tsconfig.json") {
+        "tsc"
+    } else if exists_in(root, "go.mod") {
+        "go"
+    } else {
+        "none"
+    }
+}
+
+priv fn exec_cmd(root: str, prog: str, args: Vec<str>, tool_name: str) -> CompilerRun needs { std.sys.Process } {
+    let cmd = std.sys.command(prog)
+    if !root.is_empty() {
+        std.sys.in_dir(mut cmd, root)
+    }
+    for a in args {
+        std.sys.arg(mut cmd, a)
+    }
+    std.sys.timeout(mut cmd, COMPILER_TIMEOUT_NS)
+    match try std.sys.Process.run_status(cmd) {
+        .Ok(out) => CompilerRun {
+            tool_name: tool_name.clone(),
+            exit_code: exit_of(out.status),
+            stdout: out.stdout,
+            stderr: out.stderr,
+            available: true,
+        }
+        .Err(_) => CompilerRun {
+            tool_name: tool_name.clone(),
+            exit_code: 0u8,
+            stdout: "",
+            stderr: "",
+            available: false,
+        }
+    }
+}
+
+/// Runs a compiler/checker in `root`.
+/// `mode` is one of `"auto"`, `"blood"`, `"cargo"`, `"tsc"`, `"go"`, `"none"`.
+/// When `custom_cmd` is `.Some(c)`, executes `sh -c <c>` directly.
+pub fn run_compiler(
+    root: str,
+    mode: str,
+    custom_cmd: Option<str>,
+) -> CompilerRun needs { std.sys.Fs, std.sys.Process } {
+    if custom_cmd is .Some(c) {
+        return exec_cmd(root, "sh", ["-c", c.clone()], "custom")
+    }
+    let tool = if mode == "auto" { detect_tool(root) } else { mode.clone() }
+    match tool {
+        "blood" => exec_cmd(root, "blood", ["--json", "check"], "blood")
+        "cargo" => exec_cmd(root, "cargo", ["check", "--message-format=short"], "cargo")
+        "tsc" => exec_cmd(root, "tsc", ["--noEmit"], "tsc")
+        "go" => exec_cmd(root, "go", ["vet", "./..."], "go")
+        _ => CompilerRun {
+            tool_name: "none",
+            exit_code: 0u8,
+            stdout: "",
+            stderr: "",
+            available: false,
+        }
+    }
+}

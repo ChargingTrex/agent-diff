@@ -1,0 +1,222 @@
+namespace analyzer
+
+priv fn bytes_of(s: str) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.new()
+    b.push_str(s)
+    b
+}
+
+priv fn has_code(findings: [Finding], code: str) -> bool {
+    for f in findings {
+        if f.code == code {
+            return true
+        }
+    }
+    false
+}
+
+test "Blood v0.0.26 rules catch traps and ignore comments/strings" {
+    let bad = bytes_of(r#"/* block */
+pub fn demo(x: i32) -> u64 {
+    let mut y = x as u64
+    let z = std::mem::size()
+    let o = Some(y)
+    o
+}
+@derive(std.Eq, Clone)
+pub struct Foo { pub a: u64 }
+"#)
+    let findings = scan_file("demo.blood", bad.view_of(), [])
+    assert has_code(findings.view_of(), "BLOOD_BLOCK_COMMENT")
+    assert has_code(findings.view_of(), "BLOOD_LET_MUT")
+    assert has_code(findings.view_of(), "BLOOD_AS_CAST")
+    assert has_code(findings.view_of(), "BLOOD_RUST_PATH_SEP")
+    assert has_code(findings.view_of(), "BLOOD_BARE_VARIANT")
+    assert has_code(findings.view_of(), "BLOOD_DERIVE_CLONE")
+
+    let clean = bytes_of(r#"// valid comment with /* and let mut and x as u64 and std::foo
+pub fn ok(x: i32) -> Option<u64> {
+    let s = "/* let mut a as u64 Some(1) std::bar */"
+    let _ = s
+    .Some(x.to_u64())
+}
+"#)
+    let clean_findings = scan_file("ok.blood", clean.view_of(), [])
+    assert clean_findings.len() == 0
+}
+
+test "unbalanced delimiter points root cause to exact opening line" {
+    let src = bytes_of(r#"pub fn broken() {
+    let x = [1, 2, 3
+    let y = x
+}
+"#)
+    let findings = scan_file("b.blood", src.view_of(), [])
+    assert has_code(findings.view_of(), "MISMATCHED_DELIMITER")
+    let matched = false
+    for f in findings {
+        if f.code == "MISMATCHED_DELIMITER" {
+            assert f.cause.kind == .CausedByUnclosedDelimiter
+            assert f.cause.source_line == 2
+            matched = true
+        }
+    }
+    assert matched
+}
+
+test "merge conflict markers are reported with start line root cause" {
+    let src = bytes_of(r#"let a = 1
+<<<<<<< HEAD
+let b = 2
+=======
+let b = 3
+>>>>>>> feat
+"#)
+    let findings = scan_file("m.blood", src.view_of(), [])
+    let count: u64 = 0
+    for f in findings {
+        if f.code == "MERGE_CONFLICT" {
+            assert f.cause.kind == .CausedByMergeConflict
+            assert f.cause.source_line == 2
+            count += 1
+        }
+    }
+    assert count == 3
+}
+
+test "JSON syntax validation catches invalid JSON with exact line" {
+    let bad_json = bytes_of("{\n  \"a\": 1,\n  \"b\": [1, 2,]\n}\n")
+    let findings = scan_file("cfg.json", bad_json.view_of(), [])
+    assert has_code(findings.view_of(), "JSON_SYNTAX")
+
+    let good_json = bytes_of("{\"a\": 1, \"b\": [1, 2]}\n")
+    let ok_findings = scan_file("cfg.json", good_json.view_of(), [])
+    assert ok_findings.len() == 0
+}
+
+test "removed symbol triggers cross-file BROKEN_SYMBOL_REF with root cause" {
+    let old_lib = bytes_of("pub fn compute_score(x: u64) -> u64 {\n    x + 1\n}\n")
+    let new_lib = bytes_of("pub fn compute_total(x: u64) -> u64 {\n    x + 1\n}\n")
+    let caller = bytes_of("pub fn main() -> u64 {\n    compute_score(41)\n}\n")
+    let fd = diffcore.diff_files("lib.blood", "lib.blood", old_lib.view_of(), new_lib.view_of(), .Modified, 2)
+    let new_files: Map<str, std.bytes.Bytes> = Map.new()
+    new_files.insert("lib.blood", new_lib)
+    new_files.insert("main.blood", caller)
+    let fds: Vec<diffcore.FileDiff> = [fd]
+    let removed = extract_removed_symbols(fds.view_of(), new_files)
+    assert removed.len() == 1
+    assert removed[0].name == "compute_score"
+    assert !removed[0].signature_only
+
+    let refs = find_broken_references(removed.view_of(), new_files)
+    assert refs.len() == 1
+    assert refs[0].code == "BROKEN_SYMBOL_REF"
+    assert refs[0].file == "main.blood"
+    assert refs[0].line == 2
+    assert refs[0].cause.kind == .CausedByRemovedSymbol
+    assert refs[0].cause.source_file == "lib.blood"
+    assert refs[0].cause.source_line == 1
+    assert refs[0].cause.source_symbol == "compute_score"
+}
+
+test "parse_blood_json and root-cause attribution" {
+    let json = "{\"ok\":false,\"diagnostics\":[{\"code\":\"unbound_name\",\"severity\":\"error\",\"file\":\"main.blood\",\"line\":2,\"col\":5,\"message\":\"unbound name `compute_score`\"}]}"
+    let findings = parse_blood_json(json)
+    assert findings.len() == 1
+    assert findings[0].code == "unbound_name"
+    let removed: Vec<RemovedSymbol> = [RemovedSymbol {
+        name: "compute_score",
+        kind: "fn",
+        file: "lib.blood",
+        old_line: 10,
+        signature_only: false,
+        old_line_text: "pub fn compute_score()",
+    }]
+    attribute_root_causes(mut findings, [], removed.view_of())
+    assert findings[0].cause.kind == .CausedByRemovedSymbol
+    assert findings[0].cause.source_file == "lib.blood"
+    assert findings[0].cause.source_line == 10
+    assert !findings[0].suggested_fix.is_empty()
+}
+
+test "parse_generic_diagnostics handles gcc/rust/ts/python styles" {
+    let out = "src/a.rs:12:5: error: cannot find value `foo`\nsrc/b.ts(3,8): error TS2304: Cannot find name 'bar'\nFile \"app.py\", line 9\nNameError: name 'baz' is not defined\n"
+    let findings = parse_generic_diagnostics(out)
+    assert findings.len() == 3
+    assert findings[0].file == "src/a.rs"
+    assert findings[0].line == 12
+    assert findings[1].file == "src/b.ts"
+    assert findings[1].line == 3
+    assert findings[2].file == "app.py"
+    assert findings[2].line == 9
+}
+
+test "logic checks catch duplicates, self-assign, redundant cmp, NaN eq, unreachable code" {
+    let src = bytes_of(r#"pub fn dup() -> u64 {
+    let x = 1
+    x = x
+    if x == x {
+        return 1
+    }
+    if x == NaN {
+        return 2
+    }
+    return 3
+    let dead = 4
+}
+pub fn dup() -> u64 {
+    5
+}
+"#)
+    let blocks = diffcore.extract_blocks(src.view_of(), "logic.blood")
+    let findings = scan_logic_and_types("logic.blood", src.view_of(), [], blocks.view_of())
+    assert has_code(findings.view_of(), "DUPLICATE_SYMBOL")
+    assert has_code(findings.view_of(), "SELF_ASSIGNMENT")
+    assert has_code(findings.view_of(), "REDUNDANT_COMPARISON")
+    assert has_code(findings.view_of(), "FLOAT_NAN_EQ")
+    assert has_code(findings.view_of(), "UNREACHABLE_CODE")
+}
+
+test "signature arity mismatch and Blood missing mut arg checks" {
+    let old_lib = bytes_of("pub fn add_items(a: u64, mut buf: Vec<u64>) {\n    buf.push(a)\n}\n")
+    let new_lib = bytes_of("pub fn add_items(a: u64, b: u64, mut buf: Vec<u64>) {\n    buf.push(a + b)\n}\n")
+    let caller = bytes_of("pub fn run_it() {\n    let xs: Vec<u64> = []\n    add_items(1, xs)\n    add_items(1, 2, xs)\n    add_items(1, 2, mut xs)\n}\n")
+    let fd = diffcore.diff_files("lib.blood", "lib.blood", old_lib.view_of(), new_lib.view_of(), .Modified, 2)
+    let new_blocks = diffcore.extract_blocks(new_lib.view_of(), "lib.blood")
+    let files: Map<str, std.bytes.Bytes> = Map.new()
+    files.insert("caller.blood", caller)
+    let fds: Vec<diffcore.FileDiff> = [fd]
+    let findings = check_signature_and_mut_callsites(fds.view_of(), files, new_blocks.view_of())
+    assert has_code(findings.view_of(), "SIGNATURE_ARITY_MISMATCH")
+    assert has_code(findings.view_of(), "BLOOD_MISSING_MUT_ARG")
+    let mut_count: u64 = 0
+    for f in findings {
+        if f.code == "BLOOD_MISSING_MUT_ARG" {
+            mut_count += 1
+            assert f.line == 4
+        }
+    }
+    assert mut_count == 1
+}
+
+test "rename-aware BROKEN_SYMBOL_REF suggests new name and build_feedback orders actions" {
+    let old_lib = bytes_of("pub fn old_calc(x: u64) -> u64 {\n    x * 2\n}\n")
+    let new_lib = bytes_of("pub fn new_calc(x: u64) -> u64 {\n    x * 2\n}\n")
+    let caller = bytes_of("pub fn run_it() -> u64 {\n    old_calc(5)\n}\n")
+    let fd = diffcore.diff_files("lib.blood", "lib.blood", old_lib.view_of(), new_lib.view_of(), .Modified, 2)
+    let files: Map<str, std.bytes.Bytes> = Map.new()
+    files.insert("lib.blood", new_lib)
+    files.insert("caller.blood", caller)
+    let fds: Vec<diffcore.FileDiff> = [fd]
+    let removed = extract_removed_symbols(fds.view_of(), files)
+    let refs = find_broken_references(removed.view_of(), files)
+    assert refs.len() == 1
+    assert refs[0].message.contains("renamed to `new_calc`")
+    assert refs[0].suggested_fix.contains("Replace `old_calc` with `new_calc`")
+
+    let fb = build_feedback(refs.view_of())
+    assert fb.root_cause_count == 1
+    assert fb.patterns.len() == 1
+    assert fb.next_actions.len() == 1
+    assert fb.next_actions[0].priority == 2
+}

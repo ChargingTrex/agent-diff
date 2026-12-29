@@ -1,0 +1,86 @@
+namespace report
+
+priv fn sample_report() -> Data {
+    let old = std.bytes.Bytes.new()
+    old.push_str("pub fn foo() -> u64 {\n    1\n}\n")
+    let new = std.bytes.Bytes.new()
+    new.push_str("pub fn bar() -> u64 {\n    2\n}\n")
+    let fd = diffcore.diff_files("lib.blood", "lib.blood", old.view_of(), new.view_of(), .Modified, 2)
+    let f = analyzer.Finding {
+        code: "BROKEN_SYMBOL_REF",
+        severity: .Error,
+        file: "main.blood",
+        line: 5,
+        col: 4,
+        message: "Reference to removed symbol `foo`",
+        snippet: "foo()",
+        suggested_fix: "Rename `foo` to `bar`",
+        cause: analyzer.RootCause.new(.CausedByRemovedSymbol, "lib.blood", 1, "foo", "Removed at lib.blood:1"),
+    }
+    let fs: Vec<analyzer.Finding> = [f]
+    let fb = analyzer.build_feedback(fs.view_of())
+    Data {
+        mode: "dir",
+        target_a: "old",
+        target_b: "new",
+        elapsed_ms: 3,
+        scanned_files: 2,
+        unchanged_files: 1,
+        diffs: [fd],
+        findings: move fs,
+        worktrees: [],
+        conflicts: [],
+        feedback: fb,
+    }
+}
+
+test "agent format highlights errors, root causes, and next actions" {
+    let data = sample_report()
+    let txt = render(data, FormatOptions { format: .Agent })
+    assert txt.contains("ERRORS & ROOT CAUSES")
+    assert txt.contains("AGENT NEXT ACTIONS:")
+    assert txt.contains("MISTAKE PATTERNS:")
+    assert txt.contains("BROKEN_SYMBOL_REF")
+    assert txt.contains("caused_by_removed_symbol (lib.blood:1)")
+    assert txt.contains("fix: Rename `foo` to `bar`")
+
+    let err_only = render(data, FormatOptions { format: .Agent, errors_only: true })
+    assert err_only.contains("BROKEN_SYMBOL_REF")
+    assert !err_only.contains("DIFFS (")
+}
+
+test "json format emits valid JSON with structural_changes and agent_feedback" {
+    let data = sample_report()
+    let json = render(data, FormatOptions { format: .Json })
+    let bytes: [u8] = json
+    let cur = std.json.Cursor.new(bytes)
+    assert !cur.bool_or("ok", true)?
+    let sum = cur.field("summary")?
+    assert sum.u64_or("errors", 0)? == 1
+    assert sum.u64_or("changed_files", 0)? == 1
+    let findings = cur.field("findings")?
+    let first = findings.index(0)?
+    assert first.str_or("code", "")? == "BROKEN_SYMBOL_REF"
+    let rc = first.field("root_cause")?
+    assert rc.str_or("source_file", "")? == "lib.blood"
+    assert rc.u64_or("source_line", 0)? == 1
+    let fb = cur.field("agent_feedback")?
+    assert fb.u64_or("root_cause_count", 0)? == 1
+    let files = cur.field("files")?
+    let f0 = files.index(0)?
+    let sc = f0.field("structural_changes")?
+    let _ = sc.index(0)?
+}
+
+test "unified format emits standard patch headers and diagnostics footer" {
+    let data = sample_report()
+    let u = render(data, FormatOptions { format: .Unified })
+    assert u.contains("--- a/lib.blood")
+    assert u.contains("+++ b/lib.blood")
+    assert u.contains("@@ ")
+    assert u.contains("# [ERROR] main.blood:5:4 BROKEN_SYMBOL_REF")
+
+    let stat = render(data, FormatOptions { format: .Unified, stat_only: true })
+    assert stat.contains("added")
+    assert !stat.contains("@@ ")
+}

@@ -1,0 +1,8 @@
+/// `codebase`: filesystem tree diffing, Git diff/status/blame/worktrees, and compiler diagnostic runner.
+Package {
+    name: "codebase"
+    version: "0.1.0"
+    caps: [.Fs, .Process]
+    test_caps: [.Fs, .Process, .Env]
+    deps: [Dep { name: "diffcore" }]
+}

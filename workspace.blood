@@ -1,0 +1,9 @@
+Workspace {
+    members: [
+        "pkg/diffcore",
+        "pkg/analyzer",
+        "pkg/codebase",
+        "pkg/report",
+        "apps/agent-diff",
+    ]
+}
