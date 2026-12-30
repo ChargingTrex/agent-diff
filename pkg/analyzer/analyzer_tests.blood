@@ -65,13 +65,13 @@ test "unbalanced delimiter points root cause to exact opening line" {
 }
 
 test "merge conflict markers are reported with start line root cause" {
-    let src = bytes_of(r#"let a = 1
-<<<<<<< HEAD
-let b = 2
-=======
-let b = 3
->>>>>>> feat
-"#)
+    let open = "<<<"
+    open.push("<<<< HEAD")
+    let sep = "==="
+    sep.push("====")
+    let close = ">>>"
+    close.push(">>>> feat")
+    let src = bytes_of("let a = 1\n$open\nlet b = 2\n$sep\nlet b = 3\n$close\n")
     let findings = scan_file("m.blood", src.view_of(), [])
     let count: u64 = 0
     for f in findings {

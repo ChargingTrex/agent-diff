@@ -37,7 +37,7 @@ agent-diff [OPTIONS]                       defaults to `agent-diff git .`
 | `-U`, `--context N` | Context lines around edits (default: `3`) |
 | `--check` / `--no-check` | Enable (default) or disable static, logic, arity, and root-cause checks |
 | `--compiler MODE` | Compiler checker: `auto`, `blood`, `cargo`, `tsc`, `go`, `none` (default: `none`; `auto` in `check`) |
-| `--exec CMD` | Run a custom checker command via `sh -c CMD` (60 s timeout) |
+| `--exec CMD` | Run a custom checker command directly as argv (no shell, 60 s timeout) |
 | `--base REF` | Base Git ref (commit, branch, or tag) |
 | `--head REF` | Head Git ref (paired with `--base` for `A..B` commit diff) |
 | `--staged`, `--cached` | Diff staged index against `HEAD` |
@@ -48,7 +48,7 @@ agent-diff [OPTIONS]                       defaults to `agent-diff git .`
 | `--max-hunks N` | Max hunks printed per file (default: `50`) |
 | `--strict` | Exit `1` on warnings as well as errors |
 | `--exit-code` | Exit `1` when any file differs |
-| `-V`, `--version` | Print `agent-diff 0.2.0 (pure Blood 0.0.26)` |
+| `-V`, `--version` | Print `agent-diff 0.2.1 (pure Blood 0.0.26)` |
 | `-h`, `--help` | Print CLI help |
 
 Most value flags also accept `--flag=VALUE` (e.g. `--format=json`, `--lang=rs`,

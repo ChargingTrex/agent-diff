@@ -1,5 +1,6 @@
 /out/
 /target/
+.blood/
 *.o
 /agent-diff
 /bdiff

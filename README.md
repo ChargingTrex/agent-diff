@@ -68,7 +68,7 @@ agent-diff [OPTIONS]                       # defaults to `agent-diff git .`
 | `-U`, `--context N` | Context lines around edits (default: `3`) |
 | `--check` / `--no-check` | Enable (default) or skip static/logic/type analysis |
 | `--compiler MODE` | Compiler check: `auto`, `blood`, `cargo`, `tsc`, `go`, `none` (default: `none`; `auto` in `check`) |
-| `--exec CMD` | Run custom check command via `sh -c CMD` |
+| `--exec CMD` | Run custom check command directly as argv (no shell, 60 s timeout) |
 | `--base REF` / `--head REF` | Git refs for base/head comparison |
 | `--staged`, `--cached` | Diff staged index against `HEAD` |
 | `--blame` | Attach `git blame` commit/author/summary to pre-existing errors |
@@ -77,7 +77,7 @@ agent-diff [OPTIONS]                       # defaults to `agent-diff git .`
 | `--max-files N` / `--max-hunks N` | Output truncation limits (defaults: `200` / `50`) |
 | `--strict` | Exit `1` on warnings as well as errors |
 | `--exit-code` | Exit `1` when differences exist |
-| `-V`, `--version` | Print version (`agent-diff 0.2.0 (pure Blood 0.0.26)`) |
+| `-V`, `--version` | Print version (`agent-diff 0.2.1 (pure Blood 0.0.26)`) |
 | `-h`, `--help` | Show help |
 
 ### Exit Codes
@@ -185,6 +185,13 @@ agent-diff wt . --errors-only
   ]
 }
 ```
+
+## Security & Process Execution
+
+`agent-diff` uses zero FFI and makes no network requests. `pkg/diffcore`, `pkg/analyzer`, and `pkg/report` declare `caps: []`. `pkg/codebase` declares `caps: [.Fs, .Process]` and invokes `std.sys.Process` with explicit argument vectors and timeouts (never via a shell):
+
+- `git` (`pkg/codebase/git.blood`): diffs, status, worktree listing, and optional `--blame` (30 s timeout).
+- Compiler/checker executables (`pkg/codebase/runner.blood`): `blood`, `cargo`, `tsc`, `go`, or `--exec CMD` parsed directly into `[program, args...]` (60 s timeout).
 
 ## Build & Test
 

@@ -123,3 +123,28 @@ test "git_diff_bundle, list_worktrees, and git_blame_line work on real git repo"
         }
     }
 }
+
+test "split_command_args parses argv directly and rejects malformed input" {
+    let basic = split_command_args("blood check --json")
+    assert basic.len() == 3
+    assert basic[0] == "blood"
+    assert basic[1] == "check"
+    assert basic[2] == "--json"
+
+    let quoted = split_command_args("my-tool --msg=\"hello world\" 'a b' \"\" \\ foo")
+    assert quoted.len() == 5
+    assert quoted[0] == "my-tool"
+    assert quoted[1] == "--msg=hello world"
+    assert quoted[2] == "a b"
+    assert quoted[3] == ""
+    assert quoted[4] == " foo"
+
+    let escaped = split_command_args("echo \"a\\\"b\\\\c\\n\"")
+    assert escaped.len() == 2
+    assert escaped[1] == "a\"b\\c\\n"
+
+    assert split_command_args("   \t\n  ").len() == 0
+    assert split_command_args("echo \"unclosed").len() == 0
+    assert split_command_args("echo 'unclosed").len() == 0
+    assert split_command_args("echo \\").len() == 0
+}

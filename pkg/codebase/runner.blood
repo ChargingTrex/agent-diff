@@ -68,16 +68,124 @@ priv fn exec_cmd(root: str, prog: str, args: Vec<str>, tool_name: str) -> Compil
     }
 }
 
+/// Splits a command string into `[program, args...]` without invoking a shell.
+/// Supports ASCII whitespace separation, single quotes, double quotes (`\"`, `\\`),
+/// and backslash escapes outside quotes. Returns an empty `Vec` on empty input,
+/// unclosed quotes, trailing backslash, or invalid UTF-8.
+priv fn split_command_args(raw: str) -> Vec<str> {
+    let args: Vec<str> = []
+    let cur = std.bytes.Bytes.new()
+    let in_token = false
+    let in_single = false
+    let in_double = false
+    let i: u64 = 0
+    let n = raw.len()
+    while i < n {
+        let ch = raw.byte(i)
+        if in_single {
+            if ch == '\'' {
+                in_single = false
+            } else {
+                cur.push_byte(ch)
+            }
+            i += 1
+            continue
+        }
+        if in_double {
+            if ch == '"' {
+                in_double = false
+                i += 1
+                continue
+            }
+            if ch == '\\' {
+                if i + 1 >= n {
+                    return []
+                }
+                let next = raw.byte(i + 1)
+                if next == '"' || next == '\\' {
+                    cur.push_byte(next)
+                } else {
+                    cur.push_byte(ch)
+                    cur.push_byte(next)
+                }
+                i += 2
+                continue
+            }
+            cur.push_byte(ch)
+            i += 1
+            continue
+        }
+        if ch == ' ' || ch == '\t' || ch == '\n' || ch == '\r' {
+            if in_token {
+                let tok = match try cur.to_str() {
+                    .Ok(s) => s
+                    .Err(_) => return []
+                }
+                args.push(tok)
+                cur.clear()
+                in_token = false
+            }
+            i += 1
+            continue
+        }
+        in_token = true
+        if ch == '\'' {
+            in_single = true
+            i += 1
+        } else if ch == '"' {
+            in_double = true
+            i += 1
+        } else if ch == '\\' {
+            if i + 1 >= n {
+                return []
+            }
+            cur.push_byte(raw.byte(i + 1))
+            i += 2
+        } else {
+            cur.push_byte(ch)
+            i += 1
+        }
+    }
+    if in_single || in_double {
+        return []
+    }
+    if in_token {
+        let tok = match try cur.to_str() {
+            .Ok(s) => s
+            .Err(_) => return []
+        }
+        args.push(tok)
+    }
+    args
+}
+
 /// Runs a compiler/checker in `root`.
 /// `mode` is one of `"auto"`, `"blood"`, `"cargo"`, `"tsc"`, `"go"`, `"none"`.
-/// When `custom_cmd` is `.Some(c)`, executes `sh -c <c>` directly.
+/// When `custom_cmd` is `.Some(c)`, splits `c` into argv and executes it directly without a shell.
 pub fn run_compiler(
     root: str,
     mode: str,
     custom_cmd: Option<str>,
 ) -> CompilerRun needs { std.sys.Fs, std.sys.Process } {
     if custom_cmd is .Some(c) {
-        return exec_cmd(root, "sh", ["-c", c.clone()], "custom")
+        let parts = split_command_args(c)
+        if parts.len() == 0 {
+            return CompilerRun {
+                tool_name: "custom",
+                exit_code: 2u8,
+                stdout: "",
+                stderr: "invalid --exec command",
+                available: false,
+            }
+        }
+        let prog = parts[0].clone()
+        let args: Vec<str> = []
+        let j: u64 = 1
+        while j < parts.len() {
+            args.push(parts[j].clone())
+            j += 1
+        }
+        return exec_cmd(root, prog, args, "custom")
     }
     let tool = if mode == "auto" { detect_tool(root) } else { mode.clone() }
     match tool {

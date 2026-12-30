@@ -1,7 +1,7 @@
 /// `agent-diff`: fast pure-Blood code snippet, file, codebase, and Git worktree diff checker + root-cause tracer.
 namespace agent_diff
 
-priv const VERSION: str = "agent-diff 0.2.0 (pure Blood 0.0.26)\n"
+priv const VERSION: str = "agent-diff 0.2.1 (pure Blood 0.0.26)\n"
 priv const MAX_SINGLE_FILE_BYTES: u64 = 32_000_000u64
 priv const SNIPPET_SPLIT_MARKER: str = "<<<AGENT_DIFF_NEW>>>"
 priv const LEGACY_SPLIT_MARKER: str = "<<<BDIFF_NEW>>>"
@@ -35,7 +35,7 @@ General options:
       --check          run static/logic/type error tracing (default: on)
       --no-check       skip static analysis (raw fast diff only)
       --compiler MODE  compiler check: auto, blood, cargo, tsc, go, none (default: none; auto in `check`)
-      --exec CMD       custom check command run via `sh -c CMD`
+      --exec CMD       custom check command run directly (no shell)
       --base REF       base Git ref (commit/branch/tag)
       --head REF       head Git ref (with --base for A..B diff)
       --staged         diff staged index against HEAD

@@ -14,7 +14,7 @@ description: >-
 > Diff fast, spot errors before compiling, fix root causes in priority order,
 > and stop repeating the same mistakes.
 
-`agent-diff` (`0.2.0`, pure Blood `0.0.26`, zero FFI, `999.7 KiB`) computes
+`agent-diff` (`0.2.1`, pure Blood `0.0.26`, zero FFI, `1003.4 KiB`) computes
 structural + Myers O(ND) line diffs across code snippets, files, directories,
 Git repos, and parallel Git worktrees — attributing errors back to their source
 and returning priority-ordered `AGENT NEXT ACTIONS` and `MISTAKE PATTERNS`.
