@@ -1,0 +1,902 @@
+/// `agent-diff`: fast pure-Blood code snippet, file, codebase, and Git worktree diff checker + root-cause tracer.
+namespace agent_diff
+
+priv const VERSION: str = "agent-diff 0.2.0 (pure Blood 0.0.26)\n"
+priv const MAX_SINGLE_FILE_BYTES: u64 = 32_000_000u64
+priv const SNIPPET_SPLIT_MARKER: str = "<<<AGENT_DIFF_NEW>>>"
+priv const LEGACY_SPLIT_MARKER: str = "<<<BDIFF_NEW>>>"
+
+priv const HELP: str = r#"agent-diff — fast structural + line diff checker, error spotter & root-cause tracer for coding agents.
+
+Usage:
+  agent-diff [OPTIONS] snippet               diff/check inline or stdin code snippets
+  agent-diff [OPTIONS] file <A> <B>          diff two files and scan B for errors
+  agent-diff [OPTIONS] dir <A> <B>           diff two directories/codebases + cross-file ref/arity check
+  agent-diff [OPTIONS] git [PATH]            diff Git working tree vs HEAD (or --staged / --base..--head)
+  agent-diff [OPTIONS] worktree [PATH]       inspect all Git worktrees + detect overlapping conflicts
+  agent-diff [OPTIONS] worktree <wtA> <wtB>  diff two Git worktrees (path or branch name)
+  agent-diff [OPTIONS] check [PATH]          git diff + static/logic analysis + compiler diagnostics
+  agent-diff [OPTIONS] <A> <B>               auto-detect file or directory pair
+  agent-diff [OPTIONS]                       defaults to `agent-diff git .`
+
+Snippet options (`snippet` / `snip`):
+      --old TEXT       inline old code snippet
+      --new TEXT       inline new code snippet
+      --old-file PATH  read old code from file on disk
+      --stdin          read snippet from stdin (split old/new with `<<<AGENT_DIFF_NEW>>>` or `<<<BDIFF_NEW>>>`)
+      --lang EXT       language extension hint (default: blood)
+
+General options:
+  -f, --format FMT     output format: agent (default), json, unified
+      --json           shorthand for --format json
+  -e, --errors-only    show only summary, errors, root causes, next actions, and conflicts
+      --stat           show changed file counts and structural changes without hunk lines
+  -U, --context N      context lines around edits (default: 3)
+      --check          run static/logic/type error tracing (default: on)
+      --no-check       skip static analysis (raw fast diff only)
+      --compiler MODE  compiler check: auto, blood, cargo, tsc, go, none (default: none; auto in `check`)
+      --exec CMD       custom check command run via `sh -c CMD`
+      --base REF       base Git ref (commit/branch/tag)
+      --head REF       head Git ref (with --base for A..B diff)
+      --staged         diff staged index against HEAD
+      --blame          attach `git blame` info to pre-existing errors
+      --ignore NAME    ignore an extra directory/file name (repeatable)
+      --no-ignore      do not apply default ignore list (.git, node_modules, target, ...)
+      --max-files N    max changed files shown (default: 200)
+      --max-hunks N    max hunks shown per file (default: 50)
+      --strict         exit 1 on warnings as well as errors
+      --exit-code      exit 1 when differences exist
+  -V, --version        print version
+  -h, --help           show this help
+
+Exit codes:
+  0  clean (no errors; no diffs if --exit-code)
+  1  errors detected (or warnings with --strict, or diffs with --exit-code)
+  2  CLI, I/O, or Git failure
+"#
+
+priv struct Failure {
+    priv message: str
+}
+
+priv struct Config {
+    priv format: report.OutputFormat = .Agent
+    priv errors_only: bool = false
+    priv stat_only: bool = false
+    priv context: u64 = 3u64
+    priv run_check: bool = true
+    priv compiler_mode: str = ""
+    priv custom_exec: Option<str> = .None
+    priv base_ref: Option<str> = .None
+    priv head_ref: Option<str> = .None
+    priv staged: bool = false
+    priv blame: bool = false
+    priv use_default_ignores: bool = true
+    priv extra_ignores: Vec<str> = []
+    priv max_files: u64 = 200u64
+    priv max_hunks: u64 = 50u64
+    priv strict: bool = false
+    priv exit_code_on_diff: bool = false
+    priv old_snippet: Option<str> = .None
+    priv new_snippet: Option<str> = .None
+    priv old_file: Option<str> = .None
+    priv read_stdin: bool = false
+    priv lang_ext: str = "blood"
+    priv show_help: bool = false
+    priv show_version: bool = false
+    priv positional: Vec<str> = []
+}
+
+priv struct ExecResult {
+    priv output: str
+    priv exit_code: u8
+}
+
+pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Process } {
+    let args = std.os.args()
+    let outcome: Result<ExecResult, Failure> = try {
+        let cfg = parse_args(args)?
+        execute(cfg)?
+    }
+    match outcome {
+        .Ok(res) => {
+            if !res.output.is_empty() {
+                std.sys.Stdio.write_out(res.output) catch {
+                    e => {
+                        std.sys.Stdio.eprintln("agent-diff: write failed ($e)")
+                        return 2u8
+                    }
+                }
+            }
+            res.exit_code
+        }
+        .Err(err) => {
+            std.sys.Stdio.eprintln("agent-diff: ${err.message}")
+            2u8
+        }
+    }
+}
+
+priv fn parse_u64_arg(flag: str, val: str) -> u64 fails { Failure } {
+    std.num.parse_u64(val) catch {
+        _ => fail Failure { message: "$flag expects a non-negative integer, got `$val`" }
+    }
+}
+
+priv fn parse_format(val: str) -> report.OutputFormat fails { Failure } {
+    let lower = val.lower()
+    match lower {
+        "agent" => .Agent
+        "json" => .Json
+        "unified" | "diff" => .Unified
+        _ => fail Failure { message: "unknown format `$val` (expected agent, json, or unified)" }
+    }
+}
+
+priv fn parse_args(args: Vec<str>) -> Config fails { Failure } {
+    let cfg = Config {}
+    let i: u64 = 0
+    let end_opts = false
+    while i < args.len() {
+        let a = args[i]
+        i += 1
+        if end_opts {
+            cfg.positional.push(a.clone())
+            continue
+        }
+        match a {
+            "--" => end_opts = true
+            "-h" | "--help" => {
+                cfg.show_help = true
+                return cfg
+            }
+            "-V" | "--version" => {
+                cfg.show_version = true
+                return cfg
+            }
+            "--json" => cfg.format = .Json
+            "-e" | "--errors-only" => cfg.errors_only = true
+            "--stat" => cfg.stat_only = true
+            "--check" => cfg.run_check = true
+            "--no-check" => cfg.run_check = false
+            "--staged" | "--cached" => cfg.staged = true
+            "--blame" => cfg.blame = true
+            "--stdin" => cfg.read_stdin = true
+            "--no-ignore" => cfg.use_default_ignores = false
+            "--strict" => cfg.strict = true
+            "--exit-code" => cfg.exit_code_on_diff = true
+            "-f" | "--format" => {
+                if i >= args.len() { fail Failure { message: "$a requires a format" } }
+                cfg.format = parse_format(args[i])?
+                i += 1
+            }
+            "-U" | "--context" => {
+                if i >= args.len() { fail Failure { message: "$a requires a line count" } }
+                cfg.context = parse_u64_arg(a, args[i])?
+                i += 1
+            }
+            "--compiler" => {
+                if i >= args.len() { fail Failure { message: "--compiler requires a mode" } }
+                cfg.compiler_mode = args[i].clone()
+                i += 1
+            }
+            "--exec" => {
+                if i >= args.len() { fail Failure { message: "--exec requires a command string" } }
+                cfg.custom_exec = .Some(args[i].clone())
+                i += 1
+            }
+            "--base" => {
+                if i >= args.len() { fail Failure { message: "--base requires a Git ref" } }
+                cfg.base_ref = .Some(args[i].clone())
+                i += 1
+            }
+            "--head" => {
+                if i >= args.len() { fail Failure { message: "--head requires a Git ref" } }
+                cfg.head_ref = .Some(args[i].clone())
+                i += 1
+            }
+            "--old" => {
+                if i >= args.len() { fail Failure { message: "--old requires a code snippet" } }
+                cfg.old_snippet = .Some(args[i].clone())
+                i += 1
+            }
+            "--new" => {
+                if i >= args.len() { fail Failure { message: "--new requires a code snippet" } }
+                cfg.new_snippet = .Some(args[i].clone())
+                i += 1
+            }
+            "--old-file" => {
+                if i >= args.len() { fail Failure { message: "--old-file requires a path" } }
+                cfg.old_file = .Some(args[i].clone())
+                i += 1
+            }
+            "--lang" => {
+                if i >= args.len() { fail Failure { message: "--lang requires an extension (e.g. blood, rs, py, ts)" } }
+                cfg.lang_ext = args[i].clone()
+                i += 1
+            }
+            "--ignore" => {
+                if i >= args.len() { fail Failure { message: "--ignore requires a name" } }
+                cfg.extra_ignores.push(args[i].clone())
+                i += 1
+            }
+            "--max-files" => {
+                if i >= args.len() { fail Failure { message: "--max-files requires a number" } }
+                cfg.max_files = parse_u64_arg(a, args[i])?
+                i += 1
+            }
+            "--max-hunks" => {
+                if i >= args.len() { fail Failure { message: "--max-hunks requires a number" } }
+                cfg.max_hunks = parse_u64_arg("--max-hunks", args[i])?
+                i += 1
+            }
+            _ => {
+                if a.starts_with("--format=") {
+                    cfg.format = parse_format(a[9..a.len()].clone())?
+                } else if a.starts_with("--context=") {
+                    cfg.context = parse_u64_arg("--context", a[10..a.len()].clone())?
+                } else if a.starts_with("--compiler=") {
+                    cfg.compiler_mode = a[11..a.len()].clone()
+                } else if a.starts_with("--exec=") {
+                    cfg.custom_exec = .Some(a[7..a.len()].clone())
+                } else if a.starts_with("--base=") {
+                    cfg.base_ref = .Some(a[7..a.len()].clone())
+                } else if a.starts_with("--head=") {
+                    cfg.head_ref = .Some(a[7..a.len()].clone())
+                } else if a.starts_with("--old=") {
+                    cfg.old_snippet = .Some(a[6..a.len()].clone())
+                } else if a.starts_with("--new=") {
+                    cfg.new_snippet = .Some(a[6..a.len()].clone())
+                } else if a.starts_with("--old-file=") {
+                    cfg.old_file = .Some(a[11..a.len()].clone())
+                } else if a.starts_with("--lang=") {
+                    cfg.lang_ext = a[7..a.len()].clone()
+                } else if a.starts_with("--ignore=") {
+                    cfg.extra_ignores.push(a[9..a.len()].clone())
+                } else if a.starts_with("--max-files=") {
+                    cfg.max_files = parse_u64_arg("--max-files", a[12..a.len()].clone())?
+                } else if a.starts_with("--max-hunks=") {
+                    cfg.max_hunks = parse_u64_arg("--max-hunks", a[12..a.len()].clone())?
+                } else if a.starts_with("-") && a != "-" {
+                    fail Failure { message: "unknown option `$a`; see agent-diff --help" }
+                } else {
+                    cfg.positional.push(a.clone())
+                }
+            }
+        }
+    }
+    cfg
+}
+
+priv fn walk_opts_from(cfg: Config) -> codebase.WalkOptions {
+    codebase.WalkOptions {
+        use_default_ignores: cfg.use_default_ignores,
+        extra_ignores: cfg.extra_ignores.clone(),
+    }
+}
+
+priv fn format_opts_from(cfg: Config) -> report.FormatOptions {
+    report.FormatOptions {
+        format: cfg.format,
+        errors_only: cfg.errors_only,
+        stat_only: cfg.stat_only,
+        max_files: cfg.max_files,
+        max_hunks: cfg.max_hunks,
+    }
+}
+
+priv fn compute_exit_code(cfg: Config, data: report.Data) -> u8 {
+    let errs: u64 = 0
+    let warns: u64 = 0
+    for f in data.findings {
+        if f.severity == .Error {
+            errs += 1
+        } else {
+            warns += 1
+        }
+    }
+    if errs > 0 {
+        return 1u8
+    }
+    if cfg.strict && warns > 0 {
+        return 1u8
+    }
+    if cfg.exit_code_on_diff {
+        for fd in data.diffs {
+            if fd.status != .Unchanged {
+                return 1u8
+            }
+        }
+    }
+    0u8
+}
+
+priv fn has_sig_arity_change(diffs: [diffcore.FileDiff]) -> bool {
+    for fd in diffs {
+        for sc in fd.structural {
+            if sc.kind == .SignatureChanged && sc.old_params >= 0i64 && sc.new_params >= 0i64 && sc.old_params != sc.new_params {
+                return true
+            }
+        }
+    }
+    false
+}
+
+priv fn run_static_analysis(
+    root: str,
+    walk_opts: codebase.WalkOptions,
+    diffs: [diffcore.FileDiff],
+    new_contents: Map<str, std.bytes.Bytes>,
+    mut all_contents: Map<str, std.bytes.Bytes>,
+    allow_lazy_load: bool,
+) -> (Vec<analyzer.Finding>, Vec<analyzer.RemovedSymbol>) needs { std.sys.Fs } {
+    let findings: Vec<analyzer.Finding> = []
+    let blood_mut_sigs: Vec<diffcore.SymbolBlock> = []
+
+    // 1. Scan every changed/added file for syntax, traps, duplicates, and logic bugs.
+    for fd in diffs {
+        if fd.status == .Deleted || fd.status == .Unchanged || fd.is_binary {
+            continue
+        }
+        let path = if !fd.new_path.is_empty() { fd.new_path } else { fd.old_path }
+        if new_contents.get_view(path) is .Some(bytes) {
+            let file_findings = analyzer.scan_file(path, bytes.view_of(), fd.hunks.view_of())
+            Vec.append_move(mut findings, move file_findings)
+
+            let blocks = diffcore.extract_blocks(bytes.view_of(), path)
+            let logic_findings = analyzer.scan_logic_and_types(path, bytes.view_of(), fd.hunks.view_of(), blocks.view_of())
+            Vec.append_move(mut findings, move logic_findings)
+
+            if path.lower().ends_with(".blood") {
+                for blk in blocks {
+                    if blk.mut_param_indices.len() > 0 {
+                        blood_mut_sigs.push(blk.clone())
+                    }
+                }
+            }
+        }
+    }
+
+    // 2. Detect removed/renamed symbols and check whether cross-file loading is needed.
+    let removed = analyzer.extract_removed_symbols(diffs, new_contents)
+    let needs_cross_file = removed.len() > 0 || has_sig_arity_change(diffs) || blood_mut_sigs.len() > 0
+
+    if needs_cross_file && allow_lazy_load && !root.is_empty() {
+        // Seed all_contents with new_contents first so changed files are included.
+        let nkeys = new_contents.keys_view()
+        for k in nkeys {
+            if !all_contents.contains(k) {
+                if new_contents.get_view(k) is .Some(b) {
+                    all_contents.insert(k.clone(), b.to_owned())
+                }
+            }
+        }
+        codebase.load_remaining_text_files(root, walk_opts, mut all_contents)
+    }
+
+    let search_map = if all_contents.len() > 0 { all_contents } else { new_contents }
+
+    if removed.len() > 0 {
+        let ref_findings = analyzer.find_broken_references(removed.view_of(), search_map)
+        Vec.append_move(mut findings, move ref_findings)
+    }
+    if has_sig_arity_change(diffs) || blood_mut_sigs.len() > 0 {
+        let call_findings = analyzer.check_signature_and_mut_callsites(diffs, search_map, blood_mut_sigs.view_of())
+        Vec.append_move(mut findings, move call_findings)
+    }
+
+    // 3. Correlate root causes across all findings.
+    analyzer.attribute_root_causes(mut findings, diffs, removed.view_of())
+    (move findings, move removed)
+}
+
+priv fn maybe_run_compiler(
+    cfg: Config,
+    root: str,
+    default_mode: str,
+    diffs: [diffcore.FileDiff],
+    removed: [analyzer.RemovedSymbol],
+    mut findings: Vec<analyzer.Finding>,
+) needs { std.sys.Fs, std.sys.Process } {
+    let mode = if cfg.compiler_mode.is_empty() { default_mode } else { cfg.compiler_mode }
+    if mode == "none" && cfg.custom_exec is .None {
+        return
+    }
+    let cr = codebase.run_compiler(root, mode, cfg.custom_exec)
+    if !cr.available {
+        return
+    }
+    let parsed: Vec<analyzer.Finding> = if cr.tool_name == "blood" {
+        let j = analyzer.parse_blood_json(cr.stdout)
+        if j.len() > 0 { j } else { analyzer.parse_generic_diagnostics("${cr.stdout}\n${cr.stderr}") }
+    } else {
+        analyzer.parse_generic_diagnostics("${cr.stdout}\n${cr.stderr}")
+    }
+    if parsed.len() > 0 {
+        analyzer.attribute_root_causes(mut parsed, diffs, removed)
+        Vec.append_move(mut findings, move parsed)
+    }
+}
+
+priv fn maybe_attach_blame(
+    cfg: Config,
+    repo: str,
+    mut findings: Vec<analyzer.Finding>,
+) needs { std.sys.Process } {
+    if !cfg.blame {
+        return
+    }
+    let i: u64 = 0
+    while i < findings.len() {
+        let f_kind = findings[i].cause.kind
+        let f_line = findings[i].line
+        let f_file = findings[i].file.clone()
+        if f_kind == .PreExisting && f_line > 0 && !f_file.is_empty() {
+            if codebase.git_blame_line(repo, f_file, f_line) is .Some(bi) {
+                findings[i].cause.git_commit = bi.commit
+                findings[i].cause.git_author = bi.author
+                findings[i].cause.git_summary = bi.summary
+            }
+        }
+        i += 1
+    }
+}
+
+priv fn split_stdin_snippet(text: str) -> (str, str) {
+    let m1 = "\n$SNIPPET_SPLIT_MARKER\n"
+    if (try text.find(m1)) is .Ok(pos) {
+        return (text[0..pos].clone(), text[pos + m1.len()..text.len()].clone())
+    }
+    if (try text.find(SNIPPET_SPLIT_MARKER)) is .Ok(pos) {
+        let after = pos + SNIPPET_SPLIT_MARKER.len()
+        let rest = if after < text.len() && text.byte(after) == 10u8 { after + 1 } else { after }
+        return (text[0..pos].clone(), text[rest..text.len()].clone())
+    }
+    let m2 = "\n$LEGACY_SPLIT_MARKER\n"
+    if (try text.find(m2)) is .Ok(pos) {
+        return (text[0..pos].clone(), text[pos + m2.len()..text.len()].clone())
+    }
+    if (try text.find(LEGACY_SPLIT_MARKER)) is .Ok(pos) {
+        let after = pos + LEGACY_SPLIT_MARKER.len()
+        let rest = if after < text.len() && text.byte(after) == 10u8 { after + 1 } else { after }
+        return (text[0..pos].clone(), text[rest..text.len()].clone())
+    }
+    ("", text.clone())
+}
+
+priv fn run_snippet_mode(cfg: Config) -> ExecResult needs { std.sys.Fs, std.sys.Stdio } fails { Failure } {
+    let t0 = std.perf.now_ns()
+    let old_text = ""
+    let new_text = ""
+
+    if cfg.read_stdin {
+        let raw = std.sys.Stdio.read_all_bytes(MAX_SINGLE_FILE_BYTES) catch {
+            e => fail Failure { message: "stdin: could not read ($e)" }
+        }
+        let s = raw.to_str() ?? ""
+        let (o, n) = split_stdin_snippet(s)
+        old_text = o
+        new_text = n
+    }
+
+    if cfg.old_file is .Some(p) {
+        let b = std.sys.Fs.read_regular_bounded(p, MAX_SINGLE_FILE_BYTES) catch {
+            e => fail Failure { message: "$p: could not read file ($e)" }
+        }
+        old_text = b.to_str() ?? ""
+    }
+    if cfg.old_snippet is .Some(o) {
+        old_text = o.clone()
+    }
+    if cfg.new_snippet is .Some(n) {
+        new_text = n.clone()
+    }
+
+    if old_text.is_empty() && new_text.is_empty() {
+        fail Failure { message: "`agent-diff snippet` requires --new TEXT, --old TEXT, or --stdin" }
+    }
+
+    let ext = if cfg.lang_ext.starts_with(".") { cfg.lang_ext[1..cfg.lang_ext.len()].clone() } else { cfg.lang_ext.clone() }
+    let vname = "snippet.$ext"
+    let old_b = std.bytes.Bytes.new()
+    old_b.push_str(old_text)
+    let new_b = std.bytes.Bytes.new()
+    new_b.push_str(new_text)
+
+    let fd = diffcore.diff_files(vname, vname, old_b.view_of(), new_b.view_of(), if old_text.is_empty() { .Added } else { .Modified }, cfg.context)
+    let fds: Vec<diffcore.FileDiff> = [move fd]
+    let new_map: Map<str, std.bytes.Bytes> = Map.new()
+    new_map.insert(vname.clone(), move new_b)
+    let empty_all: Map<str, std.bytes.Bytes> = Map.new()
+
+    let findings: Vec<analyzer.Finding> = []
+    if cfg.run_check {
+        let (f, _) = run_static_analysis("", walk_opts_from(cfg), fds.view_of(), new_map, mut empty_all, false)
+        findings = move f
+    }
+
+    let feedback = analyzer.build_feedback(findings.view_of())
+    let elapsed = (std.perf.now_ns() - t0) / 1_000_000u64
+    let data = report.Data {
+        mode: "snippet",
+        target_a: if old_text.is_empty() { "(empty)" } else { "old:$vname" },
+        target_b: "new:$vname",
+        elapsed_ms: elapsed,
+        scanned_files: 1,
+        unchanged_files: if fds[0].status == .Unchanged { 1 } else { 0 },
+        diffs: move fds,
+        findings: move findings,
+        worktrees: [],
+        conflicts: [],
+        feedback: move feedback,
+    }
+    let code = compute_exit_code(cfg, data)
+    let output = report.render(data, format_opts_from(cfg))
+    ExecResult { output: output, exit_code: code }
+}
+
+priv fn run_file_mode(cfg: Config, path_a: str, path_b: str) -> ExecResult needs { std.sys.Fs } fails { Failure } {
+    let t0 = std.perf.now_ns()
+    let old_b = std.sys.Fs.read_regular_bounded(path_a, MAX_SINGLE_FILE_BYTES) catch {
+        e => fail Failure { message: "$path_a: could not read file ($e)" }
+    }
+    let new_b = std.sys.Fs.read_regular_bounded(path_b, MAX_SINGLE_FILE_BYTES) catch {
+        e => fail Failure { message: "$path_b: could not read file ($e)" }
+    }
+    let fd = diffcore.diff_files(path_a, path_b, old_b.view_of(), new_b.view_of(), .Modified, cfg.context)
+    let unchanged: u64 = if fd.status == .Unchanged { 1 } else { 0 }
+    let fds: Vec<diffcore.FileDiff> = [move fd]
+    let findings: Vec<analyzer.Finding> = []
+    if cfg.run_check && !fds[0].is_binary {
+        let new_map: Map<str, std.bytes.Bytes> = Map.new()
+        new_map.insert(path_b.clone(), move new_b)
+        let empty_all: Map<str, std.bytes.Bytes> = Map.new()
+        let (f, _) = run_static_analysis("", walk_opts_from(cfg), fds.view_of(), new_map, mut empty_all, false)
+        findings = move f
+    }
+    let feedback = analyzer.build_feedback(findings.view_of())
+    let elapsed = (std.perf.now_ns() - t0) / 1_000_000u64
+    let data = report.Data {
+        mode: "file",
+        target_a: path_a.clone(),
+        target_b: path_b.clone(),
+        elapsed_ms: elapsed,
+        scanned_files: 1,
+        unchanged_files: unchanged,
+        diffs: move fds,
+        findings: move findings,
+        worktrees: [],
+        conflicts: [],
+        feedback: move feedback,
+    }
+    let code = compute_exit_code(cfg, data)
+    let output = report.render(data, format_opts_from(cfg))
+    ExecResult { output: output, exit_code: code }
+}
+
+priv fn run_dir_mode(cfg: Config, dir_a: str, dir_b: str) -> ExecResult needs { std.sys.Fs, std.sys.Process } fails { Failure } {
+    let t0 = std.perf.now_ns()
+    let opts = walk_opts_from(cfg)
+    let bundle = codebase.diff_trees(dir_a, dir_b, opts, cfg.context, false) catch {
+        e => fail Failure { message: e.message }
+    }
+    let findings: Vec<analyzer.Finding> = []
+    let removed: Vec<analyzer.RemovedSymbol> = []
+    if cfg.run_check {
+        let (f, r) = run_static_analysis(dir_b, opts, bundle.diffs.view_of(), bundle.new_contents, mut bundle.all_contents, true)
+        findings = move f
+        removed = move r
+        maybe_run_compiler(cfg, dir_b, "none", bundle.diffs.view_of(), removed.view_of(), mut findings)
+    }
+    let feedback = analyzer.build_feedback(findings.view_of())
+    let elapsed = (std.perf.now_ns() - t0) / 1_000_000u64
+    let data = report.Data {
+        mode: "dir",
+        target_a: dir_a.clone(),
+        target_b: dir_b.clone(),
+        elapsed_ms: elapsed,
+        scanned_files: bundle.scanned_files,
+        unchanged_files: bundle.unchanged_files,
+        diffs: move bundle.diffs,
+        findings: move findings,
+        worktrees: [],
+        conflicts: [],
+        feedback: move feedback,
+    }
+    let code = compute_exit_code(cfg, data)
+    let output = report.render(data, format_opts_from(cfg))
+    ExecResult { output: output, exit_code: code }
+}
+
+priv fn run_git_mode(
+    cfg: Config,
+    path: str,
+    mode_name: str,
+    default_compiler: str,
+) -> ExecResult needs { std.sys.Fs, std.sys.Process } fails { Failure } {
+    let t0 = std.perf.now_ns()
+    let opts = walk_opts_from(cfg)
+    let repo = codebase.repo_root(path) catch {
+        e => fail Failure { message: e.message }
+    }
+    let gopts = codebase.GitDiffOptions {
+        base_ref: cfg.base_ref.clone(),
+        head_ref: cfg.head_ref.clone(),
+        staged: cfg.staged,
+        context: cfg.context,
+        walk: opts.clone(),
+    }
+    let bundle = codebase.git_diff_bundle(repo, gopts) catch {
+        e => fail Failure { message: e.message }
+    }
+    let findings: Vec<analyzer.Finding> = []
+    let removed: Vec<analyzer.RemovedSymbol> = []
+    if cfg.run_check {
+        let (f, r) = run_static_analysis(repo, opts, bundle.diffs.view_of(), bundle.new_contents, mut bundle.all_contents, true)
+        findings = move f
+        removed = move r
+        maybe_run_compiler(cfg, repo, default_compiler, bundle.diffs.view_of(), removed.view_of(), mut findings)
+        maybe_attach_blame(cfg, repo, mut findings)
+    }
+    let feedback = analyzer.build_feedback(findings.view_of())
+    let target_a = match cfg.base_ref {
+        .Some(b) => b.clone()
+        .None => "HEAD"
+    }
+    let target_b = match cfg.head_ref {
+        .Some(h) => h.clone()
+        .None => if cfg.staged { "INDEX" } else { "WORKTREE" }
+    }
+    let elapsed = (std.perf.now_ns() - t0) / 1_000_000u64
+    let data = report.Data {
+        mode: mode_name.clone(),
+        target_a: target_a,
+        target_b: target_b,
+        elapsed_ms: elapsed,
+        scanned_files: bundle.scanned_files,
+        unchanged_files: bundle.unchanged_files,
+        diffs: move bundle.diffs,
+        findings: move findings,
+        worktrees: [],
+        conflicts: [],
+        feedback: move feedback,
+    }
+    let code = compute_exit_code(cfg, data)
+    let output = report.render(data, format_opts_from(cfg))
+    ExecResult { output: output, exit_code: code }
+}
+
+priv fn resolve_worktree_path(wts: [codebase.WorktreeInfo], name_or_path: str) -> str {
+    for wt in wts {
+        if wt.path == name_or_path || (!wt.branch.is_empty() && wt.branch == name_or_path) {
+            return wt.path.clone()
+        }
+    }
+    name_or_path.clone()
+}
+
+priv fn run_worktree_mode(cfg: Config, args: [str]) -> ExecResult needs { std.sys.Fs, std.sys.Process } fails { Failure } {
+    let t0 = std.perf.now_ns()
+    if args.len() == 2 {
+        let wts: Vec<codebase.WorktreeInfo> = match try codebase.list_worktrees(".") {
+            .Ok(v) => v
+            .Err(_) => []
+        }
+        let dir_a = resolve_worktree_path(wts.view_of(), args[0])
+        let dir_b = resolve_worktree_path(wts.view_of(), args[1])
+        return run_dir_mode(cfg, dir_a, dir_b)?
+    }
+    let anchor = if args.len() >= 1 { args[0] } else { "." }
+    let wts = codebase.list_worktrees(anchor) catch {
+        e => fail Failure { message: e.message }
+    }
+
+    let opts = walk_opts_from(cfg)
+    let deltas: Vec<codebase.WorktreeDelta> = []
+    let wt_summaries: Vec<report.WorktreeSummary> = []
+    let all_findings: Vec<analyzer.Finding> = []
+    let all_diffs: Vec<diffcore.FileDiff> = []
+    let total_scanned: u64 = 0
+
+    for wt in wts {
+        if wt.is_bare {
+            continue
+        }
+        let gopts = codebase.GitDiffOptions {
+            base_ref: cfg.base_ref.clone(),
+            head_ref: .None,
+            staged: false,
+            context: cfg.context,
+            walk: opts.clone(),
+        }
+        let bundle = codebase.git_diff_bundle(wt.path, gopts) catch {
+            e => {
+                all_findings.push(analyzer.Finding {
+                    code: "WORKTREE_DIFF_ERROR",
+                    severity: .Warning,
+                    file: wt.path.clone(),
+                    line: 0,
+                    col: 1,
+                    message: "Failed to diff worktree: ${e.message}",
+                    snippet: "",
+                    suggested_fix: "Ensure worktree exists and Git metadata is readable",
+                    cause: analyzer.RootCause.new(.PreExisting, wt.path, 0, "", e.message),
+                })
+                codebase.DiffBundle {
+                    diffs: [],
+                    new_contents: Map.new(),
+                    all_contents: Map.new(),
+                    scanned_files: 0,
+                    unchanged_files: 0,
+                }
+            }
+        }
+        total_scanned += bundle.scanned_files
+        let wt_errs: u64 = 0
+        let wt_warns: u64 = 0
+        let label = if !wt.branch.is_empty() { wt.branch } else { wt.path }
+        if cfg.run_check && bundle.diffs.len() > 0 {
+            let (wf, _) = run_static_analysis(wt.path, opts, bundle.diffs.view_of(), bundle.new_contents, mut bundle.all_contents, true)
+            for f in wf {
+                if f.severity == .Error { wt_errs += 1 } else { wt_warns += 1 }
+                all_findings.push(analyzer.Finding {
+                    code: f.code.clone(),
+                    severity: f.severity,
+                    file: "[$label] ${f.file}",
+                    line: f.line,
+                    col: f.col,
+                    message: f.message.clone(),
+                    snippet: f.snippet.clone(),
+                    suggested_fix: f.suggested_fix.clone(),
+                    cause: f.cause.clone(),
+                })
+            }
+        }
+        let chg: u64 = 0
+        let add: u64 = 0
+        let del: u64 = 0
+        for fd in bundle.diffs {
+            if fd.status != .Unchanged {
+                chg += 1
+                add += fd.added
+                del += fd.deleted
+                all_diffs.push(diffcore.FileDiff {
+                    old_path: if fd.old_path.is_empty() { "" } else { "[$label] ${fd.old_path}" },
+                    new_path: if fd.new_path.is_empty() { "" } else { "[$label] ${fd.new_path}" },
+                    status: fd.status,
+                    is_binary: fd.is_binary,
+                    added: fd.added,
+                    deleted: fd.deleted,
+                    old_hash: fd.old_hash,
+                    new_hash: fd.new_hash,
+                    hunks: fd.hunks.clone(),
+                    structural: fd.structural.clone(),
+                })
+            }
+        }
+        wt_summaries.push(report.WorktreeSummary {
+            path: wt.path.clone(),
+            branch: wt.branch.clone(),
+            head: wt.head.clone(),
+            changed_files: chg,
+            added_lines: add,
+            deleted_lines: del,
+            error_count: wt_errs,
+            warning_count: wt_warns,
+        })
+        deltas.push(codebase.WorktreeDelta { info: wt.clone(), diff: move bundle })
+    }
+
+    let raw_conflicts = codebase.detect_worktree_conflicts(deltas.view_of())
+    let conflicts: Vec<report.ConflictSummary> = []
+    for c in raw_conflicts {
+        conflicts.push(report.ConflictSummary {
+            rel_path: c.rel_path.clone(),
+            worktrees: c.worktrees.clone(),
+            overlap_lines: c.overlap_lines.clone(),
+            severity: c.severity.clone(),
+            reason: c.reason.clone(),
+        })
+        if c.severity == "HOT_OVERLAP" {
+            all_findings.push(analyzer.Finding {
+                code: "WORKTREE_CONFLICT",
+                severity: .Error,
+                file: c.rel_path.clone(),
+                line: if c.overlap_lines.len() > 0 { c.overlap_lines[0] } else { 1 },
+                col: 1,
+                message: "${c.reason} on `${c.rel_path}`",
+                snippet: "",
+                suggested_fix: "Coordinate or rebase the overlapping worktrees before merging",
+                cause: analyzer.RootCause.new(
+                    .CrossWorktreeConflict,
+                    c.rel_path,
+                    if c.overlap_lines.len() > 0 { c.overlap_lines[0] } else { 1 },
+                    "",
+                    c.reason,
+                ),
+            })
+        }
+    }
+
+    let feedback = analyzer.build_feedback(all_findings.view_of())
+    let elapsed = (std.perf.now_ns() - t0) / 1_000_000u64
+    let data = report.Data {
+        mode: "worktree",
+        target_a: anchor.clone(),
+        target_b: "",
+        elapsed_ms: elapsed,
+        scanned_files: total_scanned,
+        unchanged_files: 0,
+        diffs: move all_diffs,
+        findings: move all_findings,
+        worktrees: move wt_summaries,
+        conflicts: move conflicts,
+        feedback: move feedback,
+    }
+    let code = compute_exit_code(cfg, data)
+    let output = report.render(data, format_opts_from(cfg))
+    ExecResult { output: output, exit_code: code }
+}
+
+priv fn execute(cfg: Config) -> ExecResult needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { Failure } {
+    if cfg.show_version {
+        return ExecResult { output: VERSION.clone(), exit_code: 0u8 }
+    }
+    if cfg.show_help {
+        return ExecResult { output: HELP.clone(), exit_code: 0u8 }
+    }
+    if cfg.positional.len() == 0 {
+        return run_git_mode(cfg, ".", "git", "none")?
+    }
+    let cmd = cfg.positional[0]
+    match cmd {
+        "snippet" | "snip" => {
+            run_snippet_mode(cfg)?
+        }
+        "file" => {
+            if cfg.positional.len() != 3 {
+                fail Failure { message: "`agent-diff file` requires exactly two paths: <A> <B>" }
+            }
+            run_file_mode(cfg, cfg.positional[1], cfg.positional[2])?
+        }
+        "dir" => {
+            if cfg.positional.len() != 3 {
+                fail Failure { message: "`agent-diff dir` requires exactly two directories: <A> <B>" }
+            }
+            run_dir_mode(cfg, cfg.positional[1], cfg.positional[2])?
+        }
+        "git" => {
+            let path = if cfg.positional.len() >= 2 { cfg.positional[1] } else { "." }
+            run_git_mode(cfg, path, "git", "none")?
+        }
+        "check" => {
+            let path = if cfg.positional.len() >= 2 { cfg.positional[1] } else { "." }
+            run_git_mode(cfg, path, "check", "auto")?
+        }
+        "worktree" | "wt" => {
+            let rest = cfg.positional.view_of()[1..cfg.positional.len()]
+            run_worktree_mode(cfg, rest)?
+        }
+        _ => {
+            if cfg.positional.len() == 2 {
+                let a = cfg.positional[0]
+                let b = cfg.positional[1]
+                let sa = std.sys.Fs.stat(a) catch {
+                    e => fail Failure { message: "$a: cannot stat ($e)" }
+                }
+                let sb = std.sys.Fs.stat(b) catch {
+                    e => fail Failure { message: "$b: cannot stat ($e)" }
+                }
+                if sa.kind == .Dir && sb.kind == .Dir {
+                    run_dir_mode(cfg, a, b)?
+                } else if sa.kind == .File && sb.kind == .File {
+                    run_file_mode(cfg, a, b)?
+                } else {
+                    fail Failure { message: "cannot diff directory against file: $a vs $b" }
+                }
+            } else {
+                fail Failure { message: "unknown subcommand `$cmd`; see agent-diff --help" }
+            }
+        }
+    }
+}

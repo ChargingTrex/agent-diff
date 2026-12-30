@@ -1,0 +1,12 @@
+/// `agent-diff`: fast pure-Blood structural + line diff checker, error spotter, root-cause tracer, and Git worktree conflict detector for coding agents.
+Package {
+    name: "agent-diff"
+    version: "0.2.0"
+    entry: "agent_diff.main"
+    deps: [
+        Dep { name: "diffcore" }
+        Dep { name: "analyzer" }
+        Dep { name: "codebase", caps: [.Fs, .Process] }
+        Dep { name: "report" }
+    ]
+}

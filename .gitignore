@@ -1,5 +1,5 @@
-out/
-target/
+/out/
+/target/
 *.o
-agent-diff
-bdiff
+/agent-diff
+/bdiff

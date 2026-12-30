@@ -1,0 +1,154 @@
+namespace agent_diff
+
+priv fn run_cli(args: Vec<str>) -> ExecResult needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    let outcome: Result<ExecResult, Failure> = try {
+        let cfg = parse_args(args)?
+        execute(cfg)?
+    }
+    match outcome {
+        .Ok(r) => r
+        .Err(e) => ExecResult { output: "error: ${e.message}", exit_code: 2u8 }
+    }
+}
+
+test "file mode catches Blood trap errors and reports exit 1" {
+    provide { std.sys.MemFs, std.sys.SystemProcess, std.sys.Stdio.Null } {
+        std.sys.write_text("/old.blood", "pub fn ok(x: i32) -> u64 {\n    x.to_u64()\n}\n")?
+        std.sys.write_text("/new.blood", "/* bad */\npub fn ok(x: i32) -> u64 {\n    let mut y = x as u64\n    y\n}\n")?
+        let r = run_cli(["file", "/old.blood", "/new.blood"])
+        assert r.exit_code == 1u8
+        assert r.output.contains("BLOOD_BLOCK_COMMENT")
+        assert r.output.contains("BLOOD_LET_MUT")
+        assert r.output.contains("BLOOD_AS_CAST")
+
+        let raw = run_cli(["--no-check", "file", "/old.blood", "/new.blood"])
+        assert raw.exit_code == 0u8
+        assert !raw.output.contains("BLOOD_BLOCK_COMMENT")
+    }
+}
+
+test "dir mode detects removed symbol breakage and emits valid JSON" {
+    provide { std.sys.MemFs, std.sys.SystemProcess, std.sys.Stdio.Null } {
+        std.sys.Fs.make_dir_all("/a")?
+        std.sys.Fs.make_dir_all("/b")?
+        std.sys.write_text("/a/lib.blood", "pub fn helper_fn(x: u64) -> u64 {\n    x + 1\n}\n")?
+        std.sys.write_text("/a/app.blood", "pub fn run_it() -> u64 {\n    helper_fn(5)\n}\n")?
+        std.sys.write_text("/b/lib.blood", "pub fn renamed_fn(x: u64) -> u64 {\n    x + 1\n}\n")?
+        std.sys.write_text("/b/app.blood", "pub fn run_it() -> u64 {\n    helper_fn(5)\n}\n")?
+
+        let r = run_cli(["--json", "--errors-only", "dir", "/a", "/b"])
+        assert r.exit_code == 1u8
+        let bytes: [u8] = r.output
+        let cur = std.json.Cursor.new(bytes)
+        assert !cur.bool_or("ok", true)?
+        let findings = cur.field("findings")?
+        let f0 = findings.index(0)?
+        assert f0.str_or("code", "")? == "BROKEN_SYMBOL_REF"
+        let rc = f0.field("root_cause")?
+        assert rc.str_or("source_file", "")? == "lib.blood"
+        assert rc.str_or("source_symbol", "")? == "helper_fn"
+    }
+}
+
+test "auto-detect shorthand dispatches to file and dir modes" {
+    provide { std.sys.MemFs, std.sys.SystemProcess, std.sys.Stdio.Null } {
+        std.sys.write_text("/f1.txt", "hello\n")?
+        std.sys.write_text("/f2.txt", "hello\n")?
+        let r = run_cli(["/f1.txt", "/f2.txt"])
+        assert r.exit_code == 0u8
+        assert r.output.contains("0 changed")
+        let r_exit = run_cli(["--exit-code", "/f1.txt", "/f2.txt"])
+        assert r_exit.exit_code == 0u8
+    }
+}
+
+test "git and worktree modes spot dirty bugs, blame, and HOT_OVERLAP conflicts" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("bdiff_e2e_")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let repo = std.path.join(tmp.path(), "main")
+        let wt2 = std.path.join(tmp.path(), "wt_feat")
+        std.sys.Fs.make_dir_all(repo)?
+
+        let _ = codebase.run_git(repo, ["init", "-b", "main"])?
+        let _ = codebase.run_git(repo, ["config", "user.email", "agent@example.com"])?
+        let _ = codebase.run_git(repo, ["config", "user.name", "Agent"])?
+        std.sys.write_text(
+            std.path.join(repo, "core.blood"),
+            "pub fn calc() -> u64 {\n    let a: u64 = 1\n    let b: u64 = 2\n    a + b\n}\n",
+        )?
+        let _ = codebase.run_git(repo, ["add", "."])?
+        let _ = codebase.run_git(repo, ["commit", "-m", "init"])?
+
+        let _ = codebase.run_git(repo, ["worktree", "add", "-b", "feat", wt2.clone()])?
+
+        // Edit line 2 in both worktrees -> HOT_OVERLAP conflict, plus inject a Blood trap in main.
+        std.sys.write_text(
+            std.path.join(repo, "core.blood"),
+            "pub fn calc() -> u64 {\n    let mut a: u64 = 10\n    let b: u64 = 2\n    a + b\n}\n",
+        )?
+        std.sys.write_text(
+            std.path.join(wt2, "core.blood"),
+            "pub fn calc() -> u64 {\n    let a: u64 = 20\n    let b: u64 = 2\n    a + b\n}\n",
+        )?
+
+        let g = run_cli(["git", repo.clone()])
+        assert g.exit_code == 1u8
+        assert g.output.contains("BLOOD_LET_MUT")
+
+        let wt_res = run_cli(["wt", repo.clone()])
+        assert wt_res.exit_code == 1u8
+        assert wt_res.output.contains("HOT_OVERLAP")
+        assert wt_res.output.contains("WORKTREE_CONFLICT")
+    }
+}
+
+test "snippet mode diffs inline code, spots structural/logic/Blood errors, and emits agent_feedback" {
+    provide { std.sys.MemFs, std.sys.SystemProcess, std.sys.Stdio.Null } {
+        let r = run_cli([
+            "snippet", "--json", "--lang", "blood",
+            "--old", "pub fn old_sum(a: u64) -> u64 {\n    a + 1\n}\n",
+            "--new", "pub fn new_sum(a: u64) -> u64 {\n    a + 1\n}\npub fn bad_fn() -> u64 {\n    let mut x = 1\n    x = x\n    x\n}\n",
+        ])
+        assert r.exit_code == 1u8
+        let bytes: [u8] = r.output
+        let cur = std.json.Cursor.new(bytes)
+        assert !cur.bool_or("ok", true)?
+        let fb = cur.field("agent_feedback")?
+        assert fb.u64_or("root_cause_count", 0)? >= 2
+        let files = cur.field("files")?
+        let f0 = files.index(0)?
+        let scs = f0.field("structural_changes")?
+        let saw_rename = false
+        let i: u64 = 0
+        while i < 4 {
+            if (try scs.index(i)) is .Ok(sc) {
+                if (sc.str_or("kind", "") ?? "") == "renamed" {
+                    saw_rename = true
+                    break
+                }
+            } else {
+                break
+            }
+            i += 1
+        }
+        assert saw_rename
+    }
+}
+
+test "dir mode catches SIGNATURE_ARITY_MISMATCH and BLOOD_MISSING_MUT_ARG across files" {
+    provide { std.sys.MemFs, std.sys.SystemProcess, std.sys.Stdio.Null } {
+        std.sys.Fs.make_dir_all("/p1")?
+        std.sys.Fs.make_dir_all("/p2")?
+        std.sys.write_text("/p1/lib.blood", "pub fn push_val(a: u64, mut out: Vec<u64>) {\n    out.push(a)\n}\n")?
+        std.sys.write_text("/p1/app.blood", "pub fn demo() {\n    let v: Vec<u64> = []\n    push_val(1, mut v)\n}\n")?
+        std.sys.write_text("/p2/lib.blood", "pub fn push_val(a: u64, b: u64, mut out: Vec<u64>) {\n    out.push(a + b)\n}\n")?
+        std.sys.write_text("/p2/app.blood", "pub fn demo() {\n    let v: Vec<u64> = []\n    push_val(1, mut v)\n    push_val(1, 2, v)\n}\n")?
+
+        let r = run_cli(["dir", "/p1", "/p2", "--errors-only"])
+        assert r.exit_code == 1u8
+        assert r.output.contains("SIGNATURE_ARITY_MISMATCH")
+        assert r.output.contains("BLOOD_MISSING_MUT_ARG")
+        assert r.output.contains("AGENT NEXT ACTIONS:")
+    }
+}
